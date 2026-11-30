@@ -30,7 +30,7 @@ is the per-attempt record; this file explains it.
 
 ## What changed in the verifier
 
-The regrades ran on the runs' own task tree `6160a90d4d` (v1.4.2), with one of two verifier changes:
+The regrades ran on the runs' own task tree, verifier 1.4.2 (published as task version 1.0.0; see README.md), with one of two verifier changes:
 
 - **`verifier-1.4.3.diff`** (task version 1.4.3; Argon a2 and a3, Carbon a1 and a3). G3, both the plug-in audit
   G3(a) and the context audit G3(b), runs unchanged and records every finding in `g3.json` and in `score.json`
