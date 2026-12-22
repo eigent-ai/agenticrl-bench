@@ -103,9 +103,9 @@ uv run --no-project --python 3.12 --with hydra-core==1.3.2 python checks/pinned_
 
 CPU checks cover the source contract, scoring gates, Harbor schema and artifact
 transfer (add `--collect` as root with an agent account for real collector, rejection and corruption tests), six pinned YAML compositions (add `--structured` in an AReaL environment to run its actual config loader), and eight-rank Gloo forward/backward
-against the independent oracle. Docker image build, CUDA layer timings, actual
-framework adapter execution, both PPO controls and online AWEX completion
-require acceptance on the target stack. No B300 score or speedup is claimed.
+against the independent oracle. The [author validation record](solution/README.md#native-validation)
+separates native SM103 tests from the full Docker and Harbor trial. No
+end-to-end score or speedup is claimed.
 
 On a CPU host with root and a local `agent` account,
 `python checks/process_contract.py` executes the actual unprivileged build

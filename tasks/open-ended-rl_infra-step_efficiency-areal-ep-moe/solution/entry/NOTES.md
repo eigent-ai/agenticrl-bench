@@ -27,6 +27,6 @@ direct gradient accumulation and quantization are disabled. This trades
 packing and memory overhead for simpler weight ownership.
 
 CPU validation covers source transport, dispatch and tensor contracts.
-The actual CUDA kernels, workspace peak, model bindings, graph capture,
-weight updates, numerical gates and timings require acceptance on eight
-B300s. There is no native expert fallback.
+The standalone candidate passed the numerical and bitwise gates on eight
+SM103 devices, including in-place weight updates. This does not validate
+the complete PPO and online workloads. There is no native expert fallback.
