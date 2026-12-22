@@ -34,7 +34,9 @@ for Linux x86-64 and CUDA 13.0. The cubin and JIT cache wheels total about
 2.6 GB compressed. A custom base must also provide offline kernels. AReaL
 defaults to FlashAttention 3, which SGLang rejects on SM103. All three
 variants explicitly select Triton attention for the hybrid GDN model.
-The native SGLang MoE path can still use FlashInfer kernels.
+The default SGLang MoE runner also uses Triton to preserve the BF16 matrix
+layout across AWEX updates. Keep the FlashInfer kernels available offline
+for the rest of the runtime.
 Supply a compatible stack by registry digest, or leave STACK_IMAGE unset to build the pinned upstream SGLang runtime recipe with SM103 extension targets. The latter needs network access during preparation. Archive the resulting image for repeat trials because the upstream recipe includes moving package sources. Neither stack path has been exercised on eight B300s here.
 
 ```bash

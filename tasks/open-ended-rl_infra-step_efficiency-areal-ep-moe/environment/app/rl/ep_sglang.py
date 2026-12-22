@@ -74,7 +74,20 @@ def scheduler_process(*args, **kwargs):
     return awex_run_scheduler_process(*args, **kwargs)
 
 
+def server_args(argv):
+    # On Blackwell, auto selects TRT-LLM and repacks expert matrices into
+    # blocked tensors. The AWEX 0.9.0 converters publish matrix shards.
+    # Keep a compatible default for every arm and respect explicit choices.
+    if any(arg.partition("=")[0] == "--moe-runner-backend" for arg in argv):
+        return argv
+    result = [*argv, "--moe-runner-backend", "triton"]
+    if "--disable-shared-experts-fusion" not in argv:
+        result.append("--disable-shared-experts-fusion")
+    return result
+
+
 def main():
+    sys.argv[1:] = server_args(sys.argv[1:])
     from areal.engine.sglang_model_patches import apply_model_patches
     apply_model_patches(sys.argv[1:])
     from sglang.srt.entrypoints import http_server
