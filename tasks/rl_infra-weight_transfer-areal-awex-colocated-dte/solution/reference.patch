@@ -1,0 +1,2119 @@
+diff --git a/areal/engine/awex/adapters/megatron_adapter.py b/areal/engine/awex/adapters/megatron_adapter.py
+--- a/areal/engine/awex/adapters/megatron_adapter.py
++++ b/areal/engine/awex/adapters/megatron_adapter.py
+@@ -83,6 +83,7 @@
+         self._transfer_rank: int | None = None
+         self._colocate_lock = threading.Lock()
+         self._dte_config = DTERuntimeConfig.from_env()
++        self._publication = None
+         self._delta_tracker = None
+         self._delta_detector = None
+         self._weight_converter = None
+@@ -182,8 +183,10 @@
+             "tp_size": tp_size,
+             "pp_size": mpu.get_pipeline_model_parallel_world_size(),
+             "dp_size": self._engine.data_parallel_world_size,
++            "cp_size": cp_size,
+             "ep_size": mpu.get_expert_model_parallel_world_size(),
+             "dp_replicated": tp_size > 1 or cp_size > 1,
++            "colocate_dte": self._dte_config.colocated,
+             "parameter_layout": "awex",
+         }
+
+@@ -868,10 +871,24 @@
+             )
+
+         torch.cuda.ipc_collect()
+-        self._prepare_residency_for_publish()
+-
+-        self._lazy_initialize_legacy_colocate()
+-        parameters = self.get_local_shard_parameters()
++        publication = self._publication if colocate_v2 else None
++        if publication is not None:
++            # Invert while the post-step optimizer and fp32 masters are resident.
++            # Never keep an earlier HF model on either device.
++            self._residency.resume_memory(tags=["weights"])
++            self._lazy_initialize_legacy_colocate()
++            parameters = self.get_local_shard_parameters()
++            frame = publication.encode(self._delta_detector, parameters, version)
++            if frame is not None:
++                parameters = frame
++            logger.info(
++                "DTE %s v%d, base=%s", publication.mode, version, publication.base
++            )
++            self._prepare_residency_for_publish()
++        else:
++            self._prepare_residency_for_publish()
++            self._lazy_initialize_legacy_colocate()
++            parameters = self.get_local_shard_parameters()
+         tensors = list(parameters.values())
+         names = list(parameters.keys())
+         logger.info(
+@@ -1057,7 +1074,22 @@
+         except Exception:
+             self.teardown_colocate_weight_update()
+             raise
++        if self._dte_config.colocated:
++            from areal.engine.awex.dte.colocate import Publication
++
++            self._delta_detector = AdamWInversionDetector(self)
++            self._publication = Publication(
++                self._legacy_meta_server_client,
++                transfer_rank,
++                infer_world_size,
++                self._dte_config.anchor_interval,
++                timeout_s,
++            )
+         self._colocate_init_fingerprint = fingerprint
++
++    def commit_colocate_weight_update(self, version: int) -> None:
++        with self._colocate_lock:
++            self._publication.commit(version, self._delta_detector)
+
+     def execute_colocate_weight_update(self, version: int) -> None:
+         if self._colocate_init_fingerprint is None:
+@@ -1122,6 +1154,8 @@
+             "_parameters_meta",
+             "_rank_info",
+             "_colocate_init_fingerprint",
++            "_publication",
++            "_delta_detector",
+         ):
+             setattr(self, name, None)
+         self._legacy_initialized = False
+diff --git a/areal/engine/awex/adapters/sglang_adapter.py b/areal/engine/awex/adapters/sglang_adapter.py
+--- a/areal/engine/awex/adapters/sglang_adapter.py
++++ b/areal/engine/awex/adapters/sglang_adapter.py
+@@ -87,6 +87,13 @@
+             self.transfer_rank, self.infer_world_size
+         )
+
++    def _apply_colocate_frame(self, step_id):
++        if self.publication is None:
++            return super()._apply_colocate_frame(step_id)
++        from areal.engine.awex.dte.colocate import apply_frame
++
++        apply_frame(self, self.publication, step_id, super()._apply_colocate_frame)
++
+     def _set_device(self) -> None:
+         torch.cuda.set_device(self._model_device)
+         self.barrier_device = self._model_device.index
+@@ -312,6 +319,7 @@
+         self._train_to_infer_device_mapping: dict | None = None
+         self._infer_to_train_device_mapping: dict | None = None
+         self._dte_config = DTERuntimeConfig.from_env()
++        self._publication = None
+         self._legacy_meta_server_client = None
+         self._legacy_reader: NCCLWorkerWeightsReader | None = None
+         self._legacy_transfer_rank: int | None = None
+@@ -436,6 +444,7 @@
+             "dp_size": dp_size,
+             "ep_size": ep_size,
+             "num_engines": self._legacy_num_infer_engines or 1,
++            "colocate_dte": self._dte_config.colocated,
+             "converter_context": {
+                 "engine_name": "sglang",
+                 "infer_atten_tp_size": int(model_context["attn_tp_size"]),
+@@ -1300,6 +1309,8 @@
+         reader.meta_server_client = _PhysicalDeviceMetaServerClient(
+             reader.meta_server_client, self._legacy_local_gpu_id
+         )
++        reader.publication = self._publication
++        reader.timeout = self._colocate_timeout_s
+         reader.initialize()
+         if self._qwen4_frozen_contract is not None:
+             self._qwen4_parameter_identity = tuple(
+@@ -1419,6 +1430,7 @@
+             "_legacy_infer_conf",
+             "_legacy_infer_params_meta",
+             "_colocate_init_fingerprint",
++            "_publication",
+         ):
+             setattr(self, name, None)
+         self._initialized = False
+@@ -1488,11 +1500,35 @@
+         except Exception:
+             self.teardown()
+             raise
++        if self._dte_config.colocated:
++            from areal.engine.awex.dte.colocate import Publication
++
++            self._publication = Publication(
++                self._legacy_meta_server_client,
++                actual_rank,
++                infer_world_size,
++                self._dte_config.anchor_interval,
++                timeout_s,
++            )
+         self._colocate_init_fingerprint = fingerprint
++
++    def commit_colocate_weight_update(self, version: int) -> None:
++        self._publication.commit(version)
+
+     def execute_colocate_weight_update(self, version: int) -> None:
+         if self._colocate_init_fingerprint is None:
+             raise RuntimeError("AWEX colocation is not initialized")
++        if self._publication is not None:
++            owner = getattr(self._scheduler, "weight_updater", self._scheduler)
++            args = self._scheduler.server_args
++            self._publication.prepare(
++                version,
++                bool(
++                    getattr(args, "enable_weights_cpu_backup", False)
++                    and self._legacy_reader is not None
++                    and hasattr(owner, "stashed_model_static_state")
++                ),
++            )
+         self.wait_for_training_offloaded(version)
+         self.resume_memory(["weights"])
+         torch.cuda.synchronize()
+diff --git a/areal/engine/awex/dte/colocate.py b/areal/engine/awex/dte/colocate.py
+new file mode 100644
+--- /dev/null
++++ b/areal/engine/awex/dte/colocate.py
+@@ -0,0 +1,297 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Colocated DTE: decisions and source-frame checks shared by the live path."""
++
++from __future__ import annotations
++
++import math
++
++import torch
++
++from dte.core import (
++    DELTA_HEADER_NAME,
++    DELTA_IDX_SUFFIX,
++    DELTA_VAL_SUFFIX,
++    DecodedDelta,
++    decode_delta_payload,
++)
++
++
++def _uint(x):
++    return type(x) is int and x >= 0
++
++
++def select_mode(version, *, base_version, delta_count, anchor_interval, ready):
++    if (
++        not all(_uint(n) for n in (version, delta_count, anchor_interval))
++        or not isinstance(ready, tuple)
++        or not ready
++        or not all(type(x) is bool for x in ready)
++    ):
++        raise ValueError("Invalid publication arguments")
++    if base_version is None:
++        if delta_count:
++            raise ValueError("Unseeded delta chain")
++        return "full"
++    if not _uint(base_version) or version < base_version:
++        raise ValueError("Invalid base or stale policy version")
++    if version == base_version:
++        return "replay"
++    if version != base_version + 1 or not all(ready):
++        return "full"
++    if anchor_interval and delta_count >= anchor_interval:
++        return "full"
++    return "delta"
++
++
++def validate_delta(payload, specs, *, base_version, version) -> DecodedDelta:
++    """Validate the entire frame, including omitted and dense/sparse names.
++
++    A tensor index refers to the source HF shard in logical row-major order.
++    Never sort/coerce an invalid frame or mutate one of the supplied tensors.
++    """
++    if not (_uint(base_version) and _uint(version) and version == base_version + 1):
++        raise ValueError("Non-adjacent delta")
++    if not isinstance(specs, dict) or not isinstance(payload, dict):
++        raise ValueError("Expected source specs and frame dictionaries")
++    for key, shape in specs.items():
++        if (
++            not isinstance(key, str)
++            or not key
++            or key == DELTA_HEADER_NAME
++            or key.endswith((DELTA_IDX_SUFFIX, DELTA_VAL_SUFFIX))
++            or not isinstance(shape, tuple)
++            or not shape
++            or not all(_uint(n) and n for n in shape)
++        ):
++            raise ValueError("Invalid source shard specification")
++    for key, tensor in payload.items():
++        if (
++            not isinstance(key, str)
++            or not isinstance(tensor, torch.Tensor)
++            or tensor.layout != torch.strided
++            or tensor.is_meta
++        ):
++            raise ValueError("Invalid tensor entry")
++    if DELTA_HEADER_NAME not in payload or payload[DELTA_HEADER_NAME].shape != (6,):
++        raise ValueError("Missing or malformed delta header")
++    frame = decode_delta_payload(payload)
++    if (frame.header.base_version, frame.header.payload_version) != (
++        base_version,
++        version,
++    ):
++        raise ValueError("Wrong delta version")
++    if frame.dense.keys() & frame.sparse.keys():
++        raise ValueError("Ambiguous sparse/dense key")
++    for key, tensor in frame.dense.items():
++        if tensor.dtype != torch.bfloat16 or tuple(tensor.shape) != specs.get(key):
++            raise ValueError(f"Invalid dense entry {key}")
++    checks = {}
++    for key, idx, vals in frame.iter_sparse():
++        if (
++            key not in specs
++            or idx.dtype not in (torch.int32, torch.int64)
++            or vals.dtype != torch.bfloat16
++            or idx.ndim != 1
++            or vals.shape != idx.shape
++            or idx.device != vals.device
++        ):
++            raise ValueError(f"Invalid sparse entry {key}")
++        if idx.numel():
++            # One synchronization per device rather than one per shard.
++            checks.setdefault(idx.device, []).append(
++                (idx[0] >= 0)
++                & (idx[-1].long() < math.prod(specs[key]))
++                & (idx[1:] > idx[:-1]).all()
++            )
++    if any(not torch.stack(flags).all().item() for flags in checks.values()):
++        raise ValueError("Non-canonical or out-of-range sparse indices")
++    return frame
++
++
++class Publication:
++    """A worker may only expose a proposal after the gateway's second round.
++
++    Voters use physical *transfer* slots, not model parallel ranks. No GPU
++    collective can start based on a local fallback decision. The metadata
++    service lives for the duration of one gateway session.
++    """
++
++    def __init__(self, client, slot, devices, interval, timeout):
++        self.client = client
++        self.slot = slot
++        self.world = 2 * devices
++        self.interval = interval
++        self.timeout = timeout
++        self.base = None
++        self.count = 0
++        self.pending = None
++        self.mode = None
++        self._encoded_vote = False
++        self.watermark = None
++
++    def _vote(self, phase, version, ready):
++        key = f"dte_{version}_{phase}"
++        self.client.add_object_to_set(
++            key, (self.slot, self.interval, self.base, self.count, ready)
++        )
++        self.client.wait_set_until_size(key, self.world, self.timeout)
++        votes = self.client.get_object(key, timeout=self.timeout)
++        if len(votes) != self.world or {v[0] for v in votes} != set(range(self.world)):
++            raise RuntimeError("Missing or conflicting DTE vote")
++        if {v[1] for v in votes} != {self.interval}:
++            raise RuntimeError("Inconsistent anchor interval")
++        if any(v[2] is not None and v[2] >= version for v in votes):
++            raise RuntimeError("Conflicting or stale DTE proposal")
++        if len({v[2:4] for v in votes}) > 1:
++            return "full"
++        return select_mode(
++            version,
++            base_version=self.base,
++            delta_count=self.count,
++            anchor_interval=self.interval,
++            ready=tuple(v[4] for v in votes),
++        )
++
++    def prepare(self, version, ready, build=None):
++        if self.pending is not None or not _uint(version) or type(ready) is not bool:
++            raise RuntimeError("Invalid or concurrent publication")
++        self.pending = version
++        self.mode = self._vote("prepare", version, ready)
++        if self.mode != "delta":
++            return None
++        frame = None
++        if build is not None:
++            frame = build()
++        self._encoded_vote = True
++        self.mode = self._vote("encoded", version, build is None or frame is not None)
++        return frame if self.mode == "delta" else None
++
++    def encode(self, detector, params, version):
++        """The sender's tracker is disposable: encode must not advance live state."""
++        from dte.core import DeltaTracker
++
++        self.watermark = detector.capture_synced_state(params)
++
++        def build():
++            masks = detector.compute_masks(list(params), list(params.values()), version)
++            if masks is None:
++                return None
++            tracker = DeltaTracker()
++            tracker.seed(params.items(), self.base, store_snapshot=False)
++            packed = tracker.encode(params.items(), version, masks=masks)
++            return dict(zip(packed.names, packed.tensors, strict=True))
++
++        return self.prepare(
++            version,
++            self.watermark is not None and detector.has_synced_watermark(),
++            build,
++        )
++
++    def commit(self, version, detector=None):
++        if (
++            not _uint(version)
++            or self.pending != version
++            or self.mode not in ("full", "delta")
++        ):
++            raise RuntimeError("No matching prepared update")
++        if detector is not None:
++            # An infeasible full send clears, never reuses, the old watermark.
++            detector.mark_synced(version, self.watermark or ({}, {}, {}, {}))
++        self.base = version
++        self.count = self.count + 1 if self.mode == "delta" else 0
++        self.watermark = self.pending = self.mode = None
++        if self.slot == 0:
++            self.client.delete_if_exists(f"dte_{version}_prepare")
++            if self._encoded_vote:
++                self.client.delete_if_exists(f"dte_{version}_encoded")
++        self._encoded_vote = False
++
++
++def unanimous_rpc(group, operation, key, run):
++    """SGLang sends one reply per server. A barrier alone cannot reduce errors."""
++    import torch.distributed as dist
++
++    problem = None
++    try:
++        with torch.inference_mode():
++            run()
++    except Exception as exc:
++        problem = exc
++    # The world CPU group includes *both* PP and TP ranks. Do not use a
++    # separate model server's group, the IPC pairing group or just TP.
++    with torch.inference_mode(False):
++        result = [None] * dist.get_world_size(group)
++        dist.all_gather_object(result, (operation, key, problem is None), group=group)
++    if problem is not None:
++        raise problem
++    if any(r != (operation, key, True) for r in result):
++        raise RuntimeError("missing, failed, or conflicting scheduler acknowledgement")
++
++
++def apply_frame(reader, publication, version, full_apply):
++    """Open via AWEX as usual. All readers check the frame before any writes."""
++    import torch.distributed as dist
++
++    from awex.transfer.transfer_plan import slice_tensor
++    from dte.core.colocate_protocol import apply_decoded_delta_colocate
++
++    device = reader._model_device
++    group = reader.weights_update_group
++    problem = None
++    try:
++        expected = reader.infer_to_train_device_mapping[reader.transfer_rank]
++        if publication.pending != version or reader.send_rank != expected:
++            raise ValueError("Unexpected source or version for paired IPC")
++        weights = reader.deserialized_weights
++        specs = {
++            p.name: tuple(shard.shape)
++            for p in reader.training_params_meta
++            for shard in p.shards
++            if shard.global_rank == expected - reader.infer_world_size
++        }
++        if publication.mode == "delta":
++            decoded = validate_delta(
++                weights, specs, base_version=publication.base, version=version
++            )
++        elif publication.mode == "full":
++            if DELTA_HEADER_NAME in weights or any(
++                k not in weights or tuple(weights[k].shape) != dims
++                for k, dims in specs.items()
++            ):
++                raise ValueError("Invalid initial or anchor weights")
++        else:
++            raise ValueError("No data transfer expected")
++    except Exception as exc:
++        problem = exc
++    vote = torch.tensor([int(problem is not None)], dtype=torch.int32, device=device)
++    dist.all_reduce(vote, group=group)
++    if vote.item():
++        raise RuntimeError("Invalid DTE frame on at least one reader") from problem
++    if publication.mode == "full":
++        return full_apply(version)
++    from awex.transfer.nccl_stream_batch import NcclColocateStreamBatchTransport
++
++    # The bounded full-model transport uses a different packed operand type.
++    # Use AWEX's standard sparse schedule, reusing its per-reader streams.
++    if not hasattr(reader, "_dte_transport"):
++        reader._dte_transport = NcclColocateStreamBatchTransport(
++            reader.transfer_rank, reader.infer_world_size
++        )
++    apply_decoded_delta_colocate(
++        transfer_rank=reader.transfer_rank,
++        world_size=reader.infer_world_size,
++        send_plan=reader.send_transfer_plan,
++        recv_plan=reader.transfer_plan,
++        train_to_infer_device_mapping=reader.train_to_infer_device_mapping,
++        infer_to_train_device_mapping=reader.infer_to_train_device_mapping,
++        weights_update_group=group,
++        decoded=decoded,
++        recv_params=reader.parameters,
++        device=device,
++        schedule_fn=reader._dte_transport.execute_recursive_partition_stream_transfer,
++        slice_fn=slice_tensor,
++        rank_coordinate=reader.rank_coordinate,
++        step_id=version,
++    )
++    if device.type == "cuda":
++        torch.cuda.synchronize(device)
+diff --git a/areal/engine/awex/dte/delta_config.py b/areal/engine/awex/dte/delta_config.py
+--- a/areal/engine/awex/dte/delta_config.py
++++ b/areal/engine/awex/dte/delta_config.py
+@@ -103,6 +103,7 @@
+     delta_transfer: bool
+     separation_weight_update: bool
+     anchor_interval: int
++    colocate_weight_update: bool = False
+
+     @classmethod
+     def from_env(cls) -> DTERuntimeConfig:
+@@ -130,12 +131,28 @@
+                 strip_value=True,
+             ),
+             anchor_interval=anchor_interval,
++            colocate_weight_update=get_bool_env_var(
++                "DTE_COLOCATE_WEIGHT_UPDATE",
++                truthy_values=_DTE_TRUTHY_VALUES,
++                falsy_values=_DTE_FALSY_VALUES,
++                strip_value=True,
++            ),
+         )
+
+     @property
+     def enabled(self) -> bool:
+         """Whether sparse separated-card transfer is explicitly enabled."""
+         return self.separation_weight_update and self.delta_transfer
++
++    @property
++    def colocated(self) -> bool:
++        if (
++            self.delta_transfer
++            and self.colocate_weight_update
++            and self.separation_weight_update
++        ):
++            raise ValueError("Conflicting DTE topologies")
++        return self.delta_transfer and self.colocate_weight_update
+
+     def create_delta_tracker(self):
+         """Create the sender-side tracker without making DTE a base dependency."""
+diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
+--- a/areal/engine/megatron_engine.py
++++ b/areal/engine/megatron_engine.py
+@@ -1500,7 +1500,7 @@
+             model.zero_grad_buffer()
+
+     def optimizer_step(self):
+-        if self._dte_runtime_config.enabled:
++        if self._dte_runtime_config.enabled or self._dte_runtime_config.colocated:
+             # The LR scheduler advances before the subsequent weight update.
+             # Preserve the LR consumed by this optimizer step for AdamW
+             # inversion instead of reading the next-step LR later.
+diff --git a/areal/infra/scheduler/colocation.py b/areal/infra/scheduler/colocation.py
+--- a/areal/infra/scheduler/colocation.py
++++ b/areal/infra/scheduler/colocation.py
+@@ -65,32 +65,20 @@
+ ) -> list[ColocatedGpuSlot]:
+     """Order physical GPU slots like the weight-update gateway.
+
+-    Each input group represents one inference server and must list contiguous
+-    node-local devices in local-rank order. The returned order uses server base
+-    device first, then host and local rank, so it is independent of scheduler
+-    worker creation order.
++    A group is one engine. Its first physical ordinal determines group
++    order; positions *within* the mask are worker-local, not numeric order.
+     """
+     slots: list[ColocatedGpuSlot] = []
+     seen_devices: set[tuple[str, int]] = set()
+     for group_index, (host, raw_devices) in enumerate(groups):
+         if not host:
+             raise ValueError(f"GPU group {group_index} has no host")
+-        try:
+-            devices = [int(device) for device in raw_devices]
+-        except (TypeError, ValueError) as e:
+-            raise ValueError(
+-                f"GPU group {group_index} has non-numeric devices: {raw_devices}"
+-            ) from e
+-        if not devices:
+-            raise ValueError(f"GPU group {group_index} has no devices")
+-
+-        expected = list(range(devices[0], devices[0] + len(devices)))
+-        if devices != expected:
+-            raise ValueError(
+-                f"GPU group {group_index} devices must be contiguous in local-rank "
+-                f"order, got {devices}"
+-            )
+-
++        if not raw_devices or any(
++            not isinstance(d, str) or not d.isascii() or not d.isdecimal()
++            for d in raw_devices
++        ):
++            raise ValueError(f"Expected a nonempty numeric mask: {raw_devices!r}")
++        devices = [int(d) for d in raw_devices]
+         for local_rank, device_id in enumerate(devices):
+             device = (host, device_id)
+             if device in seen_devices:
+@@ -109,8 +97,10 @@
+
+     return sorted(
+         slots,
+-        key=lambda slot: colocated_gpu_rank_key(
+-            slot.host, slot.device_id, slot.local_rank
++        key=lambda slot: (
++            int(groups[slot.group_index][1][0]),
++            slot.host,
++            slot.local_rank,
+         ),
+     )
+
+diff --git a/areal/infra/scheduler/ray.py b/areal/infra/scheduler/ray.py
+--- a/areal/infra/scheduler/ray.py
++++ b/areal/infra/scheduler/ray.py
+@@ -207,12 +207,18 @@
+         except Exception:
+             pass
+
+-        if not devices:
+-            visible = os.environ.get(self.device_control_env_var)
+-            if visible:
+-                devices = [x for x in visible.split(",") if x != ""]
+-
+-        return sorted(devices, key=int)
++        mask = os.environ.get(self.device_control_env_var)
++        if mask is None:
++            return devices
++        visible = [s.strip() for s in mask.split(",")] if mask else []
++        if len(set(visible)) != len(visible) or "" in visible:
++            raise ValueError("malformed device mask")
++        if devices and (
++            len(devices) != len(visible)
++            or set(devices) not in (set(visible), {str(i) for i in range(len(visible))})
++        ):
++            raise ValueError("Ray allocation and device mask disagree")
++        return visible
+
+     def get_node_info(self) -> dict[str, Any]:
+         return {
+diff --git a/areal/utils/dte.py b/areal/utils/dte.py
+--- a/areal/utils/dte.py
++++ b/areal/utils/dte.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Dependency-free configuration helpers for separation DTE updates."""
++"""Dependency-free configuration helpers for V2 DTE updates."""
+
+ from __future__ import annotations
+
+@@ -25,18 +25,21 @@
+     if not getattr(config.actor, "enable_delta_weight_update", False):
+         return {}
+
+-    topology = _enum_value(config.rollout.scheduling_strategy.type)
+-    if topology != "separation":
+-        raise ValueError(
+-            "actor.enable_delta_weight_update=true is currently supported only "
+-            "with rollout scheduling strategy 'separation', "
+-            f"got {topology!r}"
+-        )
++    colocated = False
++    for role, other in ((config.actor, "rollout"), (config.rollout, "actor")):
++        strategy = getattr(role, "scheduling_strategy", None)
++        kind = _enum_value(getattr(strategy, "type", "separation"))
++        if kind == "colocation" and getattr(strategy, "target", None) == other:
++            if colocated:
++                raise ValueError("Circular DTE colocation")
++            colocated = True
++        elif kind != "separation":
++            raise ValueError("DTE only supports actor and rollout as partners")
+     delta_method = config.actor.weight_update_delta_method
+     if delta_method != "adamw":
+         raise ValueError("actor.weight_update_delta_method must be 'adamw'")
+     anchor_interval = config.actor.weight_update_anchor_interval
+-    if anchor_interval < 0:
++    if type(anchor_interval) is not int or anchor_interval < 0:
+         raise ValueError("actor.weight_update_anchor_interval must be non-negative")
+
+     actor_backend = _backend_name(config.actor.backend)
+@@ -71,9 +74,8 @@
+         raise ValueError("delta weight transfer does not support actor.use_lora=True")
+
+     exported_env = {
+-        # Select the separation-specific AWEX update path. Together with
+-        # DTE_DELTA_TRANSFER, this enables the DTE runtime protocol.
+-        "DTE_SEPARATION_WEIGHT_UPDATE": "1",
++        "DTE_SEPARATION_WEIGHT_UPDATE": "0" if colocated else "1",
++        "DTE_COLOCATE_WEIGHT_UPDATE": "1" if colocated else "0",
+         # Send sparse deltas between full synchronization anchors.
+         "DTE_DELTA_TRANSFER": "1",
+         # Force a full sync after N committed deltas; zero disables this anchor.
+@@ -87,7 +89,9 @@
+     for cfg_part in (config.actor, config.rollout):
+         for spec in getattr(cfg_part, "scheduling_spec", ()) or ():
+             if isinstance(spec, dict):
+-                spec.setdefault("env_vars", {}).update(exported_env)
++                if spec.get("env_vars") is None:
++                    spec["env_vars"] = {}
++                spec["env_vars"].update(exported_env)
+                 continue
+             env_vars = getattr(spec, "env_vars", None)
+             if env_vars is None:
+diff --git a/areal/v2/inference_service/sglang/awex.py b/areal/v2/inference_service/sglang/awex.py
+--- a/areal/v2/inference_service/sglang/awex.py
++++ b/areal/v2/inference_service/sglang/awex.py
+@@ -111,6 +111,18 @@
+             logger.error("Failed to init colocate weight update: %s", e)
+             return JSONResponse(status_code=500, content={"error": str(e)})
+
++    @app.post("/awex/commit_colocate_weight_update")
++    async def commit_colocate_weight_update(request: Request) -> JSONResponse:
++        try:
++            data = await request.json()
++            version = data["version"]
++            rpc_proxy.collective_rpc(
++                "awex_commit_colocate_weight_update", version=version
++            )
++            return JSONResponse(content={"status": "ok", "version": version})
++        except Exception as exc:
++            return JSONResponse(status_code=500, content={"error": str(exc)})
++
+     @app.post("/awex/execute_colocate_weight_update")
+     async def execute_colocate_weight_update(request: Request) -> JSONResponse:
+         try:
+diff --git a/areal/v2/inference_service/sglang/launch_server.py b/areal/v2/inference_service/sglang/launch_server.py
+--- a/areal/v2/inference_service/sglang/launch_server.py
++++ b/areal/v2/inference_service/sglang/launch_server.py
+@@ -58,19 +58,20 @@
+
+
+ def unmask_gpus_for_awex_colocate(server_args) -> None:
+-    """Restore the v1 GPU layout: full visibility + physical base_gpu_id.
++    """Preserve the Ray mask: CUDA IPC keys are translated by the adapter.
+
+-    AWEX colocate keys every per-device MetaServer entry on
+-    ``torch.cuda.current_device()``, which must equal the physical GPU id
+-    (unique per host). A CVD mask makes it a logical id and collides across
+-    same-host servers, so translate the mask into ``base_gpu_id`` and drop it
+-    before SGLang forks its scheduler subprocesses.
++    Physical ordinals (in particular non-unit or negative strides) cannot in
++    general be represented by SGLang's logical base/stride pair.
+     """
+-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+-    if not cvd:
+-        return
+-    server_args.base_gpu_id += physical_base_from_cvd(cvd)
+-    del os.environ["CUDA_VISIBLE_DEVICES"]
++    from areal.engine.awex.utils import resolve_physical_gpu_id
++
++    size = server_args.tp_size * server_args.pp_size
++    ids = [
++        resolve_physical_gpu_id(server_args.base_gpu_id + i * server_args.gpu_id_step)
++        for i in range(size)
++    ]
++    if len(set(ids)) != size:
++        raise ValueError("duplicate device in AWEX server")
+
+
+ def areal_launch_server(server_args) -> None:
+@@ -167,6 +168,13 @@
+
+     if awex_colocate:
+         unmask_gpus_for_awex_colocate(server_args)
++        if os.environ.get("DTE_COLOCATE_WEIGHT_UPDATE") == "1":
++            # Set before model allocations are registered with torch-memory-saver.
++            if not server_args.enable_memory_saver or not hasattr(
++                server_args, "enable_weights_cpu_backup"
++            ):
++                raise RuntimeError("Colocated DTE needs SGLang weight sleep backup")
++            server_args.enable_weights_cpu_backup = True
+
+     try:
+         areal_launch_server(server_args)
+diff --git a/areal/v2/inference_service/sglang/pp_bridge.py b/areal/v2/inference_service/sglang/pp_bridge.py
+--- a/areal/v2/inference_service/sglang/pp_bridge.py
++++ b/areal/v2/inference_service/sglang/pp_bridge.py
+@@ -45,6 +45,43 @@
+         return None
+
+
++def relay_before_collective(scheduler, rpc_type):
++    """Keep AWEX off the synchronous part of PP's receive -> send path.
++
++    The normal SGLang PP loop processes a batch, relays it, then selects
++    the next batch. handle_rpc_request ends in a *world* barrier. Processing
++    a collective before relay would block every non-final stage forever.
++    Preserve order within mixed batches; never relay or process one twice.
++    """
++    if scheduler.pp_group.is_last_rank:
++        return
++    process = scheduler.process_input_requests
++    select = scheduler.get_next_batch_to_run
++    deferred = None
++
++    def dispatch(batch):
++        nonlocal deferred
++        if deferred is not None:
++            raise RuntimeError("previous pipeline request was not dispatched")
++        if any(
++            isinstance(req, rpc_type) and req.method.startswith("awex_")
++            for req in batch
++        ):
++            deferred = batch
++            return
++        return process(batch)
++
++    def next_batch(*args, **kwargs):
++        nonlocal deferred
++        if deferred is not None:
++            batch, deferred = deferred, None
++            process(batch)
++        return select(*args, **kwargs)
++
++    scheduler.process_input_requests = dispatch
++    scheduler.get_next_batch_to_run = next_batch
++
++
+ class PPSchedulerBridge:
+     """Compose per-PP-rank weight-update capabilities onto a Scheduler instance.
+
+@@ -85,6 +122,12 @@
+             )
+             return
+
++        if getattr(
++            getattr(scheduler, "server_args", None), "disaggregation_mode", "null"
++        ) == "null" and hasattr(scheduler, "pp_group"):
++            from sglang.srt.managers.io_struct import RpcReqInput
++
++            relay_before_collective(scheduler, RpcReqInput)
+         self._bind_tp_worker(tp_worker, model_runner)
+         self._bind_model_runner(model_runner)
+
+diff --git a/areal/v2/inference_service/sglang/scheduler.py b/areal/v2/inference_service/sglang/scheduler.py
+--- a/areal/v2/inference_service/sglang/scheduler.py
++++ b/areal/v2/inference_service/sglang/scheduler.py
+@@ -43,6 +43,7 @@
+         if (
+             result_ipc
+             and resolve_scheduler_parallel_attr(scheduler, "tp_rank") == 0
++            and resolve_scheduler_parallel_attr(scheduler, "pp_rank") in (None, 0)
+             and resolve_scheduler_parallel_attr(scheduler, "dp_rank") in (None, 0)
+         ):
+             ctx = zmq.Context(1)
+@@ -65,6 +66,7 @@
+             "awex_randomize_parameters",
+             "awex_init_colocate_weight_update",
+             "awex_execute_colocate_weight_update",
++            "awex_commit_colocate_weight_update",
+             "awex_release_memory",
+             "awex_resume_memory",
+         ]
+@@ -122,7 +124,12 @@
+             from areal.utils.network import gethostip
+
+             result["ip"] = gethostip()
+-            result["device_id"] = resolve_physical_gpu_id()
++            args = self._scheduler.server_args
++            ids = [
++                resolve_physical_gpu_id(args.base_gpu_id + i * args.gpu_id_step)
++                for i in range(result["tp_size"] * result["pp_size"])
++            ]
++            result.update(device_id=ids[0], device_ids=ids)
+         self._push_result(result)
+
+     def awex_init_weights_update_group(self, **kwargs: Any) -> None:
+@@ -144,11 +151,23 @@
+     def awex_randomize_parameters(self) -> None:
+         self._require_adapter().randomize_parameters()
+
++    def _colocated_rpc(self, name, **kwargs):
++        from areal.engine.awex.dte.colocate import unanimous_rpc
++
++        def run():
++            method = getattr(self._require_colocate_adapter(), name)
++            method(**kwargs)
++
++        unanimous_rpc(self._scheduler.world_group.cpu_group, name, kwargs, run)
++
+     def awex_init_colocate_weight_update(self, **kwargs: Any) -> None:
+-        self._require_colocate_adapter().init_colocate_weight_update(**kwargs)
++        self._colocated_rpc("init_colocate_weight_update", **kwargs)
+
+     def awex_execute_colocate_weight_update(self, version: int = 0) -> None:
+-        self._require_colocate_adapter().execute_colocate_weight_update(version)
++        self._colocated_rpc("execute_colocate_weight_update", version=version)
++
++    def awex_commit_colocate_weight_update(self, version: int) -> None:
++        self._colocated_rpc("commit_colocate_weight_update", version=version)
+
+     def awex_release_memory(self, tags: list[str] | None = None) -> None:
+         self._require_colocate_adapter().release_memory(tags)
+diff --git a/areal/v2/training_service/worker/awex.py b/areal/v2/training_service/worker/awex.py
+--- a/areal/v2/training_service/worker/awex.py
++++ b/areal/v2/training_service/worker/awex.py
+@@ -176,11 +176,30 @@
+                 training_world_size=adapter.parallelism_strategy["world_size"]
+             )
+
+-        return run_endpoint(
++        response = run_endpoint(
+             "execute_colocate_weight_update",
+             lambda: submit_to_engine_thread("execute_colocate_weight_update", action),
+             return_result=False,
+         )
++
++        if isinstance(response, tuple) or response.status_code != 200:
++            return response
++        return flask_module.jsonify(status="success", version=version)
++
++    @bp.route("/commit_colocate_weight_update", methods=["POST"])
++    def commit_colocate_weight_update():
++        version = flask_module.request.get_json(force=True).get("version")
++
++        def action():
++            _require_colocate_adapter().commit_colocate_weight_update(version)
++
++        name = "commit_colocate_weight_update"
++        response = run_endpoint(
++            name, lambda: submit_to_engine_thread(name, action), return_result=False
++        )
++        if isinstance(response, tuple) or response.status_code != 200:
++            return response
++        return flask_module.jsonify(status="success", version=version)
+
+     @bp.route("/release_memory", methods=["POST"])
+     def release_memory():
+diff --git a/areal/v2/weight_update/controller/controller.py b/areal/v2/weight_update/controller/controller.py
+--- a/areal/v2/weight_update/controller/controller.py
++++ b/areal/v2/weight_update/controller/controller.py
+@@ -155,6 +155,8 @@
+         )
+         resp.raise_for_status()
+         data = resp.json()
++        if type(data.get("version")) is not int or data["version"] != version:
++            raise RuntimeError("gateway acknowledged a different version")
+         result = WeightUpdateResult(
+             status=data["status"],
+             version=data["version"],
+diff --git a/areal/v2/weight_update/gateway/app.py b/areal/v2/weight_update/gateway/app.py
+--- a/areal/v2/weight_update/gateway/app.py
++++ b/areal/v2/weight_update/gateway/app.py
+@@ -10,12 +10,13 @@
+ import aiohttp  # pyright: ignore[reportMissingImports]
+ from fastapi import FastAPI, Request  # pyright: ignore[reportMissingImports]
+ from fastapi.responses import JSONResponse  # pyright: ignore[reportMissingImports]
+-from pydantic import BaseModel  # pyright: ignore[reportMissingImports]
++from pydantic import BaseModel, Field  # pyright: ignore[reportMissingImports]
+
+ from areal.infra.scheduler.colocation import colocated_gpu_rank_key
+ from areal.infra.utils.http import async_http_retry
+ from areal.utils import logging
+ from areal.v2.weight_update.gateway.auth import require_admin_key
++from areal.v2.weight_update.gateway.colocated import Publisher, devices, send_once
+ from areal.v2.weight_update.gateway.config import (
+     PairInfo,
+     WeightUpdateConfig,
+@@ -43,7 +44,7 @@
+
+ class UpdateWeightsRequest(BaseModel):
+     pair_name: str
+-    version: int = 0
++    version: int = Field(strict=True, ge=0)
+
+
+ class DisconnectRequest(BaseModel):
+@@ -269,6 +270,7 @@
+     app.state.meta_server_addr = ""
+     app.state.colocate_pair_name = ""
+     app.state.colocate_state = "idle"
++    publisher = Publisher()
+
+     def _auth(request: Request) -> None:
+         require_admin_key(request, config.admin_api_key)
+@@ -574,6 +576,43 @@
+             ),
+         )
+
++        try:
++            if (
++                not train_urls
++                or not inference_urls
++                or len(set(train_urls + inference_urls))
++                != len(train_urls) + len(inference_urls)
++            ):
++                raise ValueError("missing or duplicate URLs")
++            dte = {
++                r.get("colocate_dte", False)
++                for r in train_parallelism + infer_parallelism
++            }
++            if len(dte) != 1 or not all(type(v) is bool for v in dte):
++                raise ValueError("inconsistent DTE capability")
++            for group, world in [
++                (train_parallelism, len(train_urls)),
++                (infer_parallelism, None),
++            ]:
++                dims = set()
++                for report in group:
++                    devices(report, world)
++                    dims.add(
++                        tuple(
++                            report.get(key + "_size", 1)
++                            for key in ("tp", "pp", "cp", "ep")
++                        )
++                    )
++                if len(dims) != 1:
++                    raise ValueError("inconsistent parallelism across workers")
++        except (KeyError, ValueError, TypeError) as exc:
++            return JSONResponse(status_code=422, content={"error": str(exc)})
++        first_by_url = dict(
++            zip(
++                inference_urls, (r["device_id"] for r in infer_parallelism), strict=True
++            )
++        )
++
+         def _index_workers_by_device(
+             urls: list[str], reports: list[dict]
+         ) -> tuple[dict[tuple[str, int], str], list[dict[str, Any]]]:
+@@ -598,22 +637,13 @@
+         def _expand_inference_coverage(
+             urls: list[str], reports: list[dict]
+         ) -> tuple[dict[tuple[str, int], tuple[str, int, int]], list[dict[str, Any]]]:
+-            # One inference URL fronts tp_size*pp_size scheduler processes, one
+-            # per GPU, but its report carries only rank-0's device id. Expand to
+-            # per-GPU coverage assuming the contiguous node-local assignment
+-            # used when the servers were forked (base_gpu_id ordering). Each
+-            # device maps to (url, engine_base_offset=local rank within the
+-            # server, instance_world).
+             coverage: dict[tuple[str, int], list[tuple[str, int, int]]] = {}
+             for url, report in zip(urls, reports, strict=True):
+                 ip = str(report["ip"])
+-                base_dev = int(report["device_id"])
+-                instance_world = max(
+-                    1,
+-                    int(report.get("tp_size", 1)) * int(report.get("pp_size", 1)),
+-                )
+-                for local in range(instance_world):
+-                    coverage.setdefault((ip, base_dev + local), []).append(
++                order = devices(report)
++                instance_world = len(order)
++                for local, physical in enumerate(order):
++                    coverage.setdefault((ip, physical), []).append(
+                         (url, local, instance_world)
+                     )
+             duplicates = [
+@@ -675,7 +705,7 @@
+         def _device_sort_key(device: tuple[str, int]) -> tuple[int, str, int]:
+             ip, device_id = device
+             _url, local, _iw = infer_by_device[device]
+-            return colocated_gpu_rank_key(ip, device_id, local)
++            return first_by_url[_url], ip, local
+
+         paired_devices = sorted(train_devices, key=_device_sort_key)
+         paired_world_size = len(paired_devices)
+@@ -794,6 +824,7 @@
+             train_world_size=train_world_size,
+             inference_world_size=infer_world_size,
+             colocate=True,
++            colocate_dte=dte.pop(),
+         )
+         registry.register(pair_info)
+
+@@ -834,17 +865,28 @@
+             len(pair_info.train_worker_urls),
+             len(pair_info.inference_worker_urls),
+         )
+-        await asyncio.gather(
+-            *[
+-                _post_once(
+-                    session,
+-                    f"{url}/awex/execute_colocate_weight_update",
+-                    timeout_s,
+-                    json_data={"version": version},
+-                )
+-                for url in pair_info.train_worker_urls + pair_info.inference_worker_urls
+-            ]
+-        )
++        async with asyncio.timeout(timeout_s):
++            # Stage globally, then publish. No committed detector or reader
++            # version before all data-plane replies have been validated.
++            for phase in (
++                ("execute", "commit") if pair_info.colocate_dte else ("execute",)
++            ):
++                async with asyncio.TaskGroup() as group:
++                    for infer, urls in (
++                        (False, pair_info.train_worker_urls),
++                        (True, pair_info.inference_worker_urls),
++                    ):
++                        for url in urls:
++                            group.create_task(
++                                send_once(
++                                    session,
++                                    url,
++                                    version,
++                                    timeout_s,
++                                    phase=phase,
++                                    inference=infer,
++                                )
++                            )
+         logger.info("[colocate-update] v%d: all workers completed", version)
+
+     async def _awex_transfer_weights(
+@@ -966,12 +1008,16 @@
+         timeout_s = config.update_timeout_s
+         start = time.monotonic()
+
++        if pair_info.colocate:
++            return await publisher.update(
++                pair_info,
++                body.version,
++                lambda: _colocate_execute_weight_update(
++                    pair_info, body.version, session, timeout_s
++                ),
++            )
+         try:
+-            if pair_info.colocate:
+-                await _colocate_execute_weight_update(
+-                    pair_info, body.version, session, timeout_s
+-                )
+-            elif pair_info.mode == "disk":
++            if pair_info.mode == "disk":
+                 await _disk_transfer_weights(
+                     pair_info, body.version, session, timeout_s
+                 )
+diff --git a/areal/v2/weight_update/gateway/colocated.py b/areal/v2/weight_update/gateway/colocated.py
+new file mode 100644
+--- /dev/null
++++ b/areal/v2/weight_update/gateway/colocated.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A live colocated session is single-flight and irrevocably failed on uncertainty."""
++
++from __future__ import annotations
++
++import asyncio
++import time
++
++import aiohttp
++
++from areal.v2.weight_update.gateway.config import WeightUpdateResult
++
++
++def devices(report, training_world=None):
++    def count(key, default=1):
++        value = report.get(key, default)
++        if type(value) is not int or value < 1:
++            raise ValueError(f"invalid {key}")
++        return value
++
++    ip, first = report["ip"], report["device_id"]
++    if not isinstance(ip, str) or not ip.strip() or type(first) is not int or first < 0:
++        raise ValueError("invalid host or ordinal")
++    tp, pp, cp, ep = (count(key + "_size") for key in ("tp", "pp", "cp", "ep"))
++    world = count("world_size", training_world or tp * pp)
++    if world % (pp * ep):
++        raise ValueError("expert and pipeline groups do not divide the physical world")
++    if training_world is not None:
++        if (
++            world != training_world
++            or world % (tp * pp * cp)
++            or count("dp_size", world // (tp * pp * cp)) * tp * pp * cp != world
++        ):
++            raise ValueError("inconsistent training parallelism")
++        width = 1
++    else:
++        if world != tp * pp or world > 65536:
++            raise ValueError("invalid server width")
++        width = world
++    ids = report.get("device_ids", list(range(first, first + width)))
++    if (
++        not isinstance(ids, list)
++        or len(ids) != width
++        or ids[0] != first
++        or any(type(d) is not int or d < 0 for d in ids)
++        or len(set(ids)) != width
++    ):
++        raise ValueError("invalid local device order")
++    return ids
++
++
++async def send_once(
++    session, url, version, timeout, *, phase="execute", inference=False
++):
++    async with session.post(
++        url + f"/awex/{phase}_colocate_weight_update",
++        json={"version": version},
++        timeout=aiohttp.ClientTimeout(total=timeout),
++        allow_redirects=False,
++    ) as reply:
++        if reply.status != 200:
++            raise RuntimeError(f"unexpected worker status {reply.status}")
++        data = await reply.json()
++        if (
++            not isinstance(data, dict)
++            or data.get("status") not in (("ok",) if inference else ("success", "ok"))
++            or type(data.get("version")) is not int
++            or data["version"] != version
++        ):
++            raise RuntimeError("missing or invalid worker acknowledgement")
++
++
++class Publisher:
++    def __init__(self):
++        self.pending = None
++        self.committed = None
++        self.failed = False
++
++    async def update(self, pair, version, dispatch):
++        def reject(reason):
++            return WeightUpdateResult(
++                status="error", version=version, duration_ms=0, error=reason
++            )
++
++        if self.failed:
++            return reject("uncertain session; restart the pair")
++        if self.pending is not None:
++            active, task = self.pending
++            if version != active:
++                return reject("another publication is in flight")
++            return await asyncio.shield(task)
++        if self.committed is not None:
++            if version < self.committed.version:
++                return reject("stale version")
++            if version == self.committed.version:
++                return self.committed
++
++        async def run():
++            start = time.monotonic()
++            try:
++                await dispatch()
++                self.committed = WeightUpdateResult(
++                    status="ok",
++                    version=version,
++                    duration_ms=(time.monotonic() - start) * 1000,
++                )
++                pair.last_version = version
++                return self.committed
++            except (Exception, asyncio.CancelledError) as exc:
++                self.failed = True
++                return reject(f"publication failed: {type(exc).__name__}")
++            finally:
++                self.pending = None
++
++        # FastAPI endpoints on one loop: reserve without yielding; a waiter
++        # disappearing does not cancel the shared operation.
++        task = asyncio.create_task(run())
++        self.pending = (version, task)
++        return await asyncio.shield(task)
+diff --git a/areal/v2/weight_update/gateway/config.py b/areal/v2/weight_update/gateway/config.py
+--- a/areal/v2/weight_update/gateway/config.py
++++ b/areal/v2/weight_update/gateway/config.py
+@@ -66,6 +66,7 @@
+
+     # Colocated mode (training and inference share GPUs)
+     colocate: bool = False
++    colocate_dte: bool = False
+
+     def __post_init__(self):
+         if not self.pair_name:
+diff --git a/awex/reader/nccl_reader.py b/awex/reader/nccl_reader.py
+--- a/awex/reader/nccl_reader.py
++++ b/awex/reader/nccl_reader.py
+@@ -436,14 +436,7 @@
+                 f"Reader {self.transfer_rank} end to receive from {send_rank} for {param_name}"
+             )
+
+-    def _update_weights_in_colocate_mode(self, step_id, **kwargs):
+-        assert self.enable_colocate_mode, "Colocate mode is not enabled"
+-        self.collect_training_weights(step_id, **kwargs)
+-        logger.info(
+-            f"Start to update weights using NCCL for step {step_id} from {len(self.transfer_plan.operations)} "
+-            f"ranks({self.send_ranks_sample}) for rank {self.rank_coordinate}."
+-        )
+-        start_time = time.time()
++    def _apply_colocate_frame(self, step_id):
+         self.colocate_transport.update_weights_in_colocate_mode(
+             self.train_to_infer_device_mapping,
+             self.infer_to_train_device_mapping,
+@@ -457,6 +450,16 @@
+             self.parameters,
+             step_id=step_id,
+         )
++
++    def _update_weights_in_colocate_mode(self, step_id, **kwargs):
++        assert self.enable_colocate_mode, "Colocate mode is not enabled"
++        self.collect_training_weights(step_id, **kwargs)
++        logger.info(
++            f"Start to update weights using NCCL for step {step_id} from {len(self.transfer_plan.operations)} "
++            f"ranks({self.send_ranks_sample}) for rank {self.rank_coordinate}."
++        )
++        start_time = time.time()
++        self._apply_colocate_frame(step_id)
+         print_current_gpu_status(
+             f"after weights update using NCCL for rank {self.rank_coordinate}"
+         )
+diff --git a/awex/transfer/transfer_plan.py b/awex/transfer/transfer_plan.py
+--- a/awex/transfer/transfer_plan.py
++++ b/awex/transfer/transfer_plan.py
+@@ -16,6 +16,7 @@
+ # under the License.
+
+ import json
++import math
+ import os
+ import time
+ from dataclasses import dataclass, field
+@@ -164,8 +165,14 @@
+         enable_debug_mode: bool = False,
+         strict_param_key_match: bool = False,
+     ):
+-        if num_infer_engines <= 0:
+-            raise ValueError("num_infer_engines must be positive")
++        if (
++            any(
++                type(n) is not int or n <= 0
++                for n in (infer_world_size, train_world_size, num_infer_engines)
++            )
++            or infer_world_size % num_infer_engines
++        ):
++            raise ValueError("Invalid transfer world or inference engine size")
+
+         self.train_world_size = train_world_size
+         self.infer_world_size = infer_world_size
+@@ -180,6 +187,60 @@
+             f"enable_debug_mode: {enable_debug_mode}, strict_param_key_match: {strict_param_key_match}"
+         )
+
++    @staticmethod
++    def _index_checked(parameters, rank_limit):
++        """Certify the complete tiling on *both* sides before rank filtering.
++
++        Bounds + pairwise disjointness + equal volume imply an exact cover.
++        Storage is per shard, never per element, including very large embeddings.
++        """
++        index = {}
++        for p in parameters:
++            if not isinstance(p.name, str) or not p.name or p.name in index:
++                raise ValueError(f"Invalid or duplicate parameter {p.name!r}")
++            index[p.name] = p
++            shape = p.global_shape
++            if (
++                not shape
++                or any(type(n) is not int or n <= 0 for n in shape)
++                or type(p.global_numel) is not int
++                or math.prod(shape) != p.global_numel
++                or not p.replicas
++            ):
++                raise ValueError(f"Invalid global metadata for {p.name}")
++            for replica in p.replicas:
++                boxes = []
++                volume = 0
++                for shard in replica.shards:
++                    start, dims = shard.global_offset, shard.shape
++                    if (
++                        shard.name != p.name
++                        or type(shard.global_rank) is not int
++                        or not 0 <= shard.global_rank < rank_limit
++                        or not start
++                        or not dims
++                        or len(start) != len(shape)
++                        or len(dims) != len(shape)
++                        or any(type(x) is not int or x < 0 for x in start)
++                        or any(type(n) is not int or n <= 0 for n in dims)
++                        or type(shard.numel) is not int
++                        or math.prod(dims) != shard.numel
++                    ):
++                        raise ValueError(f"Invalid shard metadata for {p.name}")
++                    end = tuple(x + n for x, n in zip(start, dims))
++                    if any(z > n for z, n in zip(end, shape)):
++                        raise ValueError(f"Out of bounds shard for {p.name}")
++                    for lo, hi in boxes:
++                        if all(
++                            a < d and c < b for a, b, c, d in zip(start, end, lo, hi)
++                        ):
++                            raise ValueError(f"Overlapping shards of {p.name}")
++                    boxes.append((start, end))
++                    volume += shard.numel
++                if volume != p.global_numel:
++                    raise ValueError(f"Incomplete replica of {p.name}")
++        return index
++
+     def build_weights_mapping_operations(
+         self,
+         inference_weights_meta: List[ParameterMeta],
+@@ -197,15 +258,17 @@
+         Returns:
+             TransferPlan containing communication operations
+         """
+-        # Validate input parameters
+-        if not inference_weights_meta or not training_weights_meta:
+-            logger.warning("Empty weights meta provided, returning empty plan")
+-            return []
+-
+-        # Create a mapping from parameter name to ParameterMeta for both inference and training
+-        inference_meta_dict = {meta.name: meta for meta in inference_weights_meta}
+-        training_meta_dict = {meta.name: meta for meta in training_weights_meta}
+-
++        if global_transfer_rank is not None and (
++            type(global_transfer_rank) is not int
++            or not 0 <= global_transfer_rank < self.world_size
++        ):
++            raise ValueError("Invalid transfer rank")
++        inference_meta_dict = self._index_checked(
++            inference_weights_meta, self.infer_instance_world_size
++        )
++        training_meta_dict = self._index_checked(
++            training_weights_meta, self.train_world_size
++        )
+         infer_keys = set(inference_meta_dict.keys())
+         train_keys = set(training_meta_dict.keys())
+         common_params = infer_keys & train_keys
+@@ -256,6 +319,8 @@
+             inference_meta = inference_meta_dict[param_name]
+             training_meta = training_meta_dict[param_name]
+
++            if tuple(inference_meta.global_shape) != tuple(training_meta.global_shape):
++                raise ValueError(f"Incompatible global shapes for {param_name}")
+             # Build communication plan for this parameter
+             param_plan = self._build_parameter_communication_plan(
+                 param_name,
+@@ -587,6 +652,11 @@
+         training_weights_meta: List[ParameterMeta],
+         global_transfer_rank: int,
+     ) -> TransferPlan:
++        if (
++            type(global_transfer_rank) is not int
++            or not 0 <= global_transfer_rank < self.world_size
++        ):
++            raise ValueError("Invalid local transfer rank")
+         is_train = global_transfer_rank >= self.infer_world_size
+         name = "train" if is_train else "infer"
+         start_time = time.time()
+diff --git a/my_tests/test_adamw.py b/my_tests/test_adamw.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_adamw.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Test the real inversion detector, not a supplied 'changed positions' mask."""
++
++import os
++import unittest
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++
++import torch
++import torch.distributed as dist
++
++from areal.engine.awex.dte.delta_detect import AdamWInversionDetector
++
++NAME = "model.layers.13.self_attn.q_proj.weight"
++
++
++class Shard:
++    """One local MCore shard interface over a real torch AdamW optimizer."""
++
++    def __init__(self, rank=None):
++        self.rng = torch.Generator().manual_seed(952)
++        full = torch.randn(256, 256, generator=self.rng) * 0.025
++        self.visible = full.to(torch.bfloat16)
++        # The two cuts are intentionally uneven and neither is row aligned.
++        self.bounds = (
++            (0, full.numel())
++            if rank is None
++            else (0, 24797, full.numel())[rank : rank + 2]
++        )
++        a, b = self.bounds
++        self.master = torch.nn.Parameter(full.view(-1)[a:b].clone())
++        self.rank = rank
++        self.opt = torch.optim.AdamW(
++            [self.master],
++            lr=1.7e-5,
++            betas=(0.9, 0.999),
++            eps=1e-8,
++            weight_decay=0.017,
++            foreach=False,
++        )
++        self.inner = NS(
++            optimizer=self.opt,
++            model_float16_groups=[[self.visible]],
++            shard_fp32_from_float16_groups=[[self.master]],
++            _get_model_param_range_map=lambda param: {
++                "param": NS(start=a, end=b, size=b - a)
++            },
++            data_parallel_group=None if rank is None else dist.group.WORLD,
++        )
++
++    def _iter_model_params_for_delta(self):
++        yield self.visible
++
++    def _get_inner_optimizers(self):
++        return [self.inner]
++
++    def _iter_hf_with_overrides(self, overrides):
++        yield NAME, overrides.get(id(self.visible), self.visible)
++
++    def step(self, v):
++        a, b = self.bounds
++        self.master.grad = torch.randn(self.visible.shape, generator=self.rng).view(-1)[
++            a:b
++        ]
++        group = self.opt.param_groups[0]
++        group["lr"] = group["_areal_last_step_lr"] = 1.7e-5 * (0.45 if v % 2 else 1.0)
++        self.opt.step()
++        group["lr"] = (
++            3.2e-3  # a subsequent schedule change is NOT the just-completed LR
++        )
++        self.visible.zero_()
++        self.visible.view(-1)[a:b].copy_(self.master.detach())
++        if self.rank is not None:
++            dist.all_reduce(self.visible)
++
++
++class RealAdamW(unittest.TestCase):
++    def test_no_false_negatives(self):
++        self.check_chain(None)
++
++    @patch.dict(os.environ, {"DTE_STREAMING_RECONSTRUCT": "1"})
++    def check_chain(self, rank):
++        state = Shard(rank)
++        inv = AdamWInversionDetector(state)
++        for version in range(1, 10):
++            old = state.visible.clone()
++            state.step(version)
++            if version > 1:
++                masks = inv.compute_masks([NAME], [state.visible], version)
++                self.assertIsNotNone(masks)
++                index = masks[NAME]
++                self.assertEqual(index.dtype, torch.int32)
++                actual = (
++                    old.view(torch.int16)
++                    .ne(state.visible.view(torch.int16))
++                    .sum()
++                    .item()
++                )
++                self.assertGreater(actual, 0)
++                self.assertLess(index.numel() * 6, old.numel() * 2)
++                print("inversion", version, actual, index.numel())
++                # Reconstruct using only the published positions. Compare signed
++                # zeros and every other BF16 bit pattern, not float tolerances.
++                old.view(-1)[index.long()] = state.visible.view(-1)[index.long()]
++                self.assertTrue(
++                    torch.equal(old.view(torch.int16), state.visible.view(torch.int16))
++                )
++            inv.mark_synced(version, inv.capture_synced_state({NAME: state.visible}))
++        if rank is not None:
++            state.step(10)
++            if rank == 1:
++                state.opt.param_groups[0].pop("_areal_last_step_lr")
++            # One missing owner invalidates reconstruction on BOTH peers.
++            self.assertIsNone(inv.compute_masks([NAME], [state.visible], 10))
+diff --git a/my_tests/test_gloo.py b/my_tests/test_gloo.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_gloo.py
+@@ -0,0 +1,170 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise the production codec + planner + delta protocol using two CPU ranks.
++
++Only the transport scheduler is substituted. The GPU verifier additionally
++requires native NCCL, actual IPC imports and AdamW inversion on the live model.
++"""
++
++import datetime
++import math
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace as NS
++
++import torch
++import torch.distributed as dist
++
++from awex.meta.weight_meta import (
++    ParameterMeta,
++    ParameterReplicaMeta,
++    ParameterShardMeta,
++    ShardingType,
++)
++from awex.transfer.transfer_plan import TransferPlanBuilder
++from dte.core import DELTA_HEADER_NAME, DELTA_IDX_SUFFIX, DELTA_VAL_SUFFIX, DeltaHeader
++
++from areal.engine.awex.dte.colocate import apply_frame, unanimous_rpc
++
++BF = torch.bfloat16
++
++
++def metadata(name, axis, cut):
++    shards = []
++    shape = (9, 11)
++    for rank, (start, stop) in enumerate([(0, cut), (cut, shape[axis])]):
++        offset, dims = [0, 0], list(shape)
++        offset[axis], dims[axis] = start, stop - start
++        shards.append(
++            ParameterShardMeta(
++                tp_rank=rank,
++                attn_tp_rank=rank,
++                pp_rank=0,
++                ep_rank=0,
++                ep_tp_rank=0,
++                global_rank=rank,
++                world_size=2,
++                engine_rank=0,
++                name=name,
++                shape=tuple(dims),
++                numel=math.prod(dims),
++                dtype=BF,
++                global_offset=tuple(offset),
++                sharding_type=ShardingType.TP_SHARDING,
++                num_shards=2,
++                sharding_dim=axis,
++            )
++        )
++    return ParameterMeta(
++        name, 99, shape, BF, shards, [ParameterReplicaMeta(shards[::-1])]
++    )
++
++
++def schedule(rank, world, sends, recvs, group, coord, step):
++    ops = [op for m in (sends, recvs) for peer in sorted(m) for _, op in m[peer]]
++    if ops:
++        for pending in dist.batch_isend_irecv(ops):
++            pending.wait()
++
++
++def run(rank, store):
++    torch.set_num_threads(1)
++    dist.init_process_group(
++        "gloo",
++        init_method=store,
++        rank=rank,
++        world_size=2,
++        timeout=datetime.timedelta(seconds=30),
++    )
++    try:
++        unanimous_rpc(dist.group.WORLD, "execute", 2, lambda: None)
++
++        def nonleader_error():
++            if rank == 1:
++                raise RuntimeError("failed to flush")
++
++        for key, fn in [(2, nonleader_error), (rank + 3, lambda: None)]:
++            try:
++                unanimous_rpc(dist.group.WORLD, "execute", key, fn)
++            except RuntimeError:
++                pass
++            else:
++                raise AssertionError("one reply must not mask a failed or stale peer")
++        exercise(rank)
++        from my_tests.test_adamw import RealAdamW
++
++        RealAdamW().check_chain(rank)
++    finally:
++        dist.destroy_process_group()
++
++
++def exercise(rank):
++    keys = ("sparse", "dense", "absent")
++    src = [metadata(key, 0, 4) for key in keys]
++    dst = [metadata(key, 1, 7) for key in keys]
++    # Deliberately swap IPC pairing: training global rank 0 shares a
++    # physical device with inference rank 1, not with inference rank 0.
++    writer = 1 - rank
++    planner = TransferPlanBuilder(2, 2)
++    mats = {name: torch.arange(99, dtype=BF).reshape(9, 11) for name in keys}
++    cols = slice(None, 7) if rank == 0 else slice(7, None)
++    rows = slice(None, 4) if writer == 0 else slice(4, None)
++    targets = {name: mat[:, cols].T.contiguous().T for name, mat in mats.items()}
++    reader = NS(
++        _model_device=torch.device("cpu"),
++        _dte_transport=NS(execute_recursive_partition_stream_transfer=schedule),
++        weights_update_group=dist.group.WORLD,
++        infer_to_train_device_mapping={0: 3, 1: 2},
++        train_to_infer_device_mapping={2: 1, 3: 0},
++        transfer_rank=rank,
++        rank_coordinate=str(rank),
++        send_rank=writer + 2,
++        infer_world_size=2,
++        training_params_meta=src,
++        send_transfer_plan=planner.build_local_transfer_plan(dst, src, writer + 2),
++        transfer_plan=planner.build_local_transfer_plan(dst, src, rank),
++        parameters=targets,
++    )
++    before = {k: t.clone() for k, t in targets.items()}
++    mats["sparse"].view(-1)[[0, 10, 45, 98]] = -0.0
++    mats["dense"].add_(4.0)
++    source = mats["sparse"][rows].flatten()
++    idx = torch.signbit(source).nonzero(as_tuple=True)[0].int()
++    frame = {
++        DELTA_HEADER_NAME: DeltaHeader(9, 8, 1, 1).to_tensor(),
++        "sparse" + DELTA_IDX_SUFFIX: idx,
++        "sparse" + DELTA_VAL_SUFFIX: source[idx.long()],
++        "dense": mats["dense"][rows],
++    }
++    pub = NS(pending=9, mode="delta", base=8)
++    reader.deserialized_weights = dict(frame)
++    if rank == 0:
++        reader.deserialized_weights["sparse" + DELTA_IDX_SUFFIX] = idx.flip(0)
++    try:
++        apply_frame(reader, pub, 9, None)
++    except RuntimeError as err:
++        assert "Invalid DTE frame" in str(err)
++    else:
++        raise AssertionError("accepted one corrupted peer")
++    assert all(torch.equal(before[k], t) for k, t in targets.items())
++    reader.deserialized_weights = frame
++    apply_frame(reader, pub, 9, None)
++    for k, mat in mats.items():
++        assert torch.equal(
++            targets[k].view(torch.int16), mat[:, cols].view(torch.int16)
++        ), k
++    # A fully empty frame still exchanges the per-op counts symmetrically.
++    reader.deserialized_weights = {DELTA_HEADER_NAME: DeltaHeader(10, 9).to_tensor()}
++    apply_frame(reader, NS(pending=10, mode="delta", base=9), 10, None)
++    for k, mat in mats.items():
++        assert torch.equal(
++            targets[k].view(torch.int16), mat[:, cols].view(torch.int16)
++        ), k
++
++
++class TwoProcesses(unittest.TestCase):
++    def test_opposite_cuts(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            torch.multiprocessing.spawn(
++                run, args=((Path(tmp) / "store").as_uri(),), nprocs=2
++            )
+diff --git a/my_tests/test_http.py b/my_tests/test_http.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_http.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise both phases on the public endpoints with loopback HTTP participants."""
++
++import asyncio
++import unittest
++from unittest.mock import patch
++
++from aiohttp import web
++from httpx import ASGITransport, AsyncClient
++
++from areal.v2.weight_update.gateway import app
++from areal.v2.weight_update.gateway.config import WeightUpdateConfig
++
++
++class PublishHTTP(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.trace = []
++        self.bad = None
++        self.divergent = False
++        self.lock = asyncio.Event()
++        self.lock.set()
++        self.last = asyncio.Event()
++        server = web.Application()
++        server.router.add_route("*", "/{name}/awex/{op}", self.serve)
++        runner = web.AppRunner(server, shutdown_timeout=1)
++        await runner.setup()
++        self.addAsyncCleanup(runner.cleanup)
++        await web.TCPSite(runner, "127.0.0.1", 0).start()
++        self.url = f"http://127.0.0.1:{runner.addresses[0][1]}"
++        self.enterContext(
++            patch.object(app, "_ensure_meta_server", return_value="127.0.0.1:2000")
++        )
++        config = WeightUpdateConfig(init_timeout_s=5, update_timeout_s=5)
++        self.api = app.create_app(config)
++        await self.enterAsyncContext(self.api.router.lifespan_context(self.api))
++        self.client = await self.enterAsyncContext(
++            AsyncClient(
++                transport=ASGITransport(app=self.api),
++                base_url="http://gateway",
++                headers={"Authorization": "Bearer " + config.admin_api_key},
++            )
++        )
++        self.addCleanup(self.lock.set)
++
++    async def serve(self, request):
++        peer, rpc = request.match_info["name"], request.match_info["op"]
++        if rpc == "report_parallelism":
++            return web.json_response(
++                dict(
++                    ip="192.0.2.1",
++                    device_id=int(peer[-1]),
++                    tp_size=1,
++                    pp_size=1,
++                    world_size=2 if peer.startswith("t") else 1,
++                    colocate_dte=not (self.divergent and peer == "i0"),
++                )
++            )
++        if rpc == "init_colocate_weight_update":
++            return web.json_response({"status": "ok"})
++        phase = rpc.removesuffix("_colocate_weight_update")
++        version = (await request.json())["version"]
++        self.trace.append((phase, peer, version))
++        if peer == "t1" and phase == "execute":
++            self.last.set()
++            await self.lock.wait()
++        if self.bad == (phase, peer):
++            version -= 1
++        return web.json_response({"version": version, "status": "ok"})
++
++    async def connect(self):
++        return await self.client.post(
++            "/connect",
++            json=dict(
++                pair_name="sql",
++                mode="awex",
++                colocate=True,
++                train_worker_urls=[self.url + "/t1", self.url + "/t0"],
++                inference_worker_urls=[self.url + "/i0", self.url + "/i1"],
++            ),
++        )
++
++    async def send(self, v):
++        r = await self.client.post(
++            "/update_weights", json={"pair_name": "sql", "version": v}
++        )
++        return r.status_code == 200 and r.json()["status"] == "ok"
++
++    async def test_mixed_capabilities(self):
++        self.divergent = True
++        self.assertIn((await self.connect()).status_code, range(400, 500))
++        self.assertEqual(self.trace, [])
++
++    async def test_prepared_barrier(self):
++        self.assertEqual((await self.connect()).status_code, 200)
++        self.lock.clear()
++        calls = [asyncio.create_task(self.send(5)) for _ in range(3)]
++        try:
++            await asyncio.wait_for(self.last.wait(), 2)
++            self.assertNotIn("commit", [r[0] for r in self.trace])
++            self.assertFalse(await self.send(6))
++        finally:
++            self.lock.set()
++            results = await asyncio.gather(*calls)
++        self.assertEqual(results, [True] * 3)
++        self.assertTrue(await self.send(5))
++        self.assertEqual([r[0] for r in self.trace], ["execute"] * 4 + ["commit"] * 4)
++        self.assertEqual(
++            {(p, 5) for p in ("t0", "t1", "i0", "i1")}, {r[1:] for r in self.trace}
++        )
++        self.assertEqual(len(set(self.trace)), 8)
++
++    async def stale_ack(self, phase):
++        self.assertEqual((await self.connect()).status_code, 200)
++        self.assertTrue(await self.send(1))
++        self.trace.clear()
++        self.bad = (phase, "i1")
++        self.assertFalse(await self.send(2))
++        if phase == "execute":
++            self.assertNotIn("commit", [r[0] for r in self.trace])
++        self.assertEqual(self.api.state.registry.get_by_name("sql").last_version, 1)
++        self.bad = None
++        for v in (1, 2, 3):
++            self.assertFalse(await self.send(v))
++        self.assertEqual({2}, {r[2] for r in self.trace})
++
++    async def test_stale_execute(self):
++        await self.stale_ack("execute")
++
++    async def test_stale_commit(self):
++        await self.stale_ack("commit")
+diff --git a/my_tests/test_metadata.py b/my_tests/test_metadata.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_metadata.py
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise the actual AWEX loopback protocol, not an in-memory oracle."""
++
++from concurrent.futures import ThreadPoolExecutor
++from unittest import TestCase
++
++from areal.engine.awex.dte.colocate import Publication
++
++
++class Metalink(TestCase):
++    def test_global_voting(self):
++        from awex.meta.meta_server import (
++            MetaServerClient,
++            start_meta_server,
++            stop_meta_server,
++        )
++
++        address, port = start_meta_server("127.0.0.1")
++        self.addCleanup(stop_meta_server)
++        participants = []
++        for slot in range(4):
++            client = MetaServerClient(address, port)
++            self.addCleanup(client.close)
++            participants.append(Publication(client, slot, 2, 2, 8))
++        with ThreadPoolExecutor(4) as pool:
++            for v, expected in enumerate(
++                ("full", "delta", "delta", "full", "delta", "full", "full", "delta"), 1
++            ):
++
++                def propose(p):
++                    # First a missing backup, then a late failed inversion.
++                    build = None
++                    if p.slot >= 2:
++
++                        def build():
++                            return None if (v, p.slot) == (7, 3) else {"version": v}
++
++                    return p.prepare(v, (v, p.slot) != (6, 1), build)
++
++                frames = list(pool.map(propose, participants))
++                self.assertEqual({p.mode for p in participants}, {expected})
++                self.assertEqual({p.base for p in participants}, {v - 1 or None})
++                if expected == "delta":
++                    self.assertEqual(frames[2:], [{"version": v}] * 2)
++                else:
++                    self.assertEqual(frames, [None] * 4)
++                for p in participants:
++                    p.commit(v)
++                self.assertEqual({p.base for p in participants}, {v})
+diff --git a/my_tests/test_pipeline.py b/my_tests/test_pipeline.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_pipeline.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Observe the pinned SGLang PP event loop up to the first scheduling decision."""
++
++from types import SimpleNamespace as NS
++from unittest import TestCase
++
++from areal.v2.inference_service.sglang.pp_bridge import relay_before_collective
++
++
++class Chosen(Exception):
++    pass
++
++
++class PipelineControl(TestCase):
++    def test_control_before_select(self):
++        from sglang.srt.managers.io_struct import RpcReqInput
++        from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
++
++        def order(bind, method, last=False):
++            events = []
++            mixed = [object(), RpcReqInput(method=method, parameters={}), object()]
++
++            def choose():
++                events.append("select")
++                raise Chosen()
++
++            def handle(batch):
++                self.assertEqual(batch, mixed)
++                events.append("process")
++
++            def send(batch, async_send):
++                self.assertTrue(async_send)
++                self.assertEqual(batch, mixed)
++                events.append("relay")
++                return []
++
++            engine = NS(
++                pp_size=2,
++                pp_loop_size=1,
++                pp_group=NS(is_last_rank=last),
++                running_mbs=[None],
++                last_mbs=[None],
++                mbs=[None],
++                send_req_work=[],
++                init_pp_loop_state=lambda: None,
++                recv_requests=lambda: mixed,
++                _pp_commit_comm_work=lambda x: None,
++                _pp_send_pyobj_to_next_stage=send,
++                process_input_requests=handle,
++                get_next_batch_to_run=choose,
++            )
++            if bind:
++                relay_before_collective(engine, RpcReqInput)
++            with self.assertRaises(Chosen):
++                SchedulerPPMixin.event_loop_pp(engine)
++            return events
++
++        target = "awex_execute_colocate_weight_update"
++        self.assertEqual(order(False, target), ["process", "relay", "select"])
++        self.assertEqual(order(True, target), ["relay", "process", "select"])
++        self.assertEqual(order(True, "other"), ["process", "relay", "select"])
++        self.assertEqual(order(True, target, True), ["process", "select"])
+diff --git a/my_tests/test_protocol.py b/my_tests/test_protocol.py
+new file mode 100644
+--- /dev/null
++++ b/my_tests/test_protocol.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++"""State-machine checks; no model download, credentials or GPU needed."""
++
++import asyncio
++from concurrent.futures import ThreadPoolExecutor
++from threading import Condition
++from types import SimpleNamespace as NS
++from unittest import IsolatedAsyncioTestCase, TestCase
++
++import torch
++
++from dte.core import DELTA_HEADER_NAME, DeltaHeader
++
++from areal.engine.awex.dte.colocate import Publication, validate_delta
++from areal.v2.weight_update.gateway.colocated import Publisher
++
++
++class Metadata:
++    def __init__(self):
++        self.values = {}
++        self.lock = Condition()
++
++    def add_object_to_set(self, key, vote):
++        with self.lock:
++            self.values.setdefault(key, set()).add(vote)
++            self.lock.notify_all()
++
++    def wait_set_until_size(self, key, n, timeout):
++        with self.lock:
++            if not self.lock.wait_for(lambda: len(self.values[key]) >= n, timeout):
++                raise TimeoutError(key)
++
++    def get_object(self, key, timeout):
++        with self.lock:
++            return set(self.values[key])
++
++    def delete_if_exists(self, key):
++        self.values.pop(key, None)
++
++
++class Detector:
++    def __init__(self, missing=False):
++        self.synced = None
++        self.missing = missing
++
++    def capture_synced_state(self, params):
++        return (1, 2, 3, 4)
++
++    def has_synced_watermark(self):
++        return self.synced is not None
++
++    def compute_masks(self, names, tensors, version):
++        if self.missing:
++            return None
++        return {name: torch.tensor([0, 5]) for name in names}
++
++    def mark_synced(self, version, state):
++        self.synced = version
++
++
++class Protocol(TestCase):
++    def test_collective_prepare(self):
++        service = Metadata()
++        slots = [Publication(service, i, 2, 2, 4.0) for i in range(4)]
++        detectors = [Detector(), Detector()]
++        w = torch.arange(64, dtype=torch.bfloat16)
++        params = {"model.embed_tokens.weight": w, "lm_head.weight": w}
++        for v, mode in enumerate(
++            [
++                "full",
++                "delta",
++                "delta",
++                "full",
++                "delta",
++                "full",
++                "full",
++                "full",
++                "delta",
++            ],
++            start=1,
++        ):
++            # Lost optimizer history, missing TMS base, CP state divergence.
++            detectors[0].missing = v == 6
++            if v == 8:
++                slots[-1].base = 5
++            original = [(slot.base, slot.count) for slot in slots]
++
++            def participate(i):
++                if i < 2:
++                    return slots[i].prepare(v, (v, i) != (7, 1))
++                return slots[i].encode(detectors[i - 2], params, v)
++
++            with ThreadPoolExecutor(4) as pool:
++                frames = list(pool.map(participate, range(4)))
++            self.assertEqual({slot.mode for slot in slots}, {mode})
++            self.assertEqual([(slot.base, slot.count) for slot in slots], original)
++            self.assertEqual(detectors[0].synced, v - 1 or None)
++            if mode == "delta":
++                for payload in frames[2:]:
++                    decoded = validate_delta(
++                        payload,
++                        {k: (64,) for k in params},
++                        base_version=v - 1,
++                        version=v,
++                    )
++                    self.assertEqual(set(decoded.sparse), set(params))
++                    for _, idx, val in decoded.iter_sparse():
++                        self.assertTrue(torch.equal(w[idx.long()], val))
++            else:
++                self.assertEqual(frames, [None] * 4)
++            for slot, detector in zip(slots, [None, None, *detectors], strict=True):
++                slot.commit(v, detector)
++            self.assertEqual(service.values, {})
++            self.assertEqual({s.base for s in slots}, {v})
++            self.assertEqual({d.synced for d in detectors}, {v})
++
++    def test_global_expert_names(self):
++        # Both source shards contain local experts.0; different global keys.
++        a, b = [f"model.layers.5.mlp.experts.{i}.up_proj.weight" for i in (0, 4)]
++        data = {
++            DELTA_HEADER_NAME: DeltaHeader(8, 7, 0, 1).to_tensor(),
++            a: torch.ones((9, 3), dtype=torch.bfloat16),
++        }
++        with self.assertRaises(ValueError):
++            validate_delta(data, {b: (9, 3)}, base_version=7, version=8)
++
++    def test_pp_endpoints(self):
++        # Independent PP endpoint storage; updates must reach both aliases.
++        a, b = "model.embed_tokens.weight", "lm_head.weight"
++        w = torch.ones((9, 3), dtype=torch.bfloat16)
++        payload = {
++            DELTA_HEADER_NAME: DeltaHeader(8, 7, 0, 2).to_tensor(),
++            a: w,
++            b: w.clone(),
++        }
++        decoded = validate_delta(
++            payload, {a: (9, 3), b: (9, 3)}, base_version=7, version=8
++        )
++        self.assertNotEqual(decoded.dense[a].data_ptr(), decoded.dense[b].data_ptr())
++        self.assertTrue(torch.equal(decoded.dense[a], decoded.dense[b]))
++
++
++class Quarantine(IsolatedAsyncioTestCase):
++    async def test_late_after_missing_ack(self):
++        peer = NS(last_version=5)
++        gateway = Publisher()
++        late = asyncio.get_running_loop().create_future()
++        calls = []
++
++        async def lost():
++            calls.append(6)
++            await asyncio.wait_for(asyncio.shield(late), timeout=0.01)
++
++        replies = await asyncio.gather(
++            *[gateway.update(peer, 6, lost) for _ in range(4)]
++        )
++        self.assertTrue(all(r.status == "error" for r in replies))
++        late.set_result(None)
++        for version in (5, 6, 7):
++            reply = await gateway.update(peer, version, lost)
++            self.assertEqual(reply.status, "error")
++        self.assertEqual(calls, [6])
++        self.assertEqual(peer.last_version, 5)
