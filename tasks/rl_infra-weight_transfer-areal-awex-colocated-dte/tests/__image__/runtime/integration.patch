@@ -1,0 +1,35 @@
+--- a/sglang/srt/entrypoints/http_server.py
++++ b/sglang/srt/entrypoints/http_server.py
+@@ -1305,7 +1305,8 @@
+         _global_state.tokenizer_manager.abort_request(
+             rid=obj.rid, abort_all=obj.abort_all
+         )
+-        return Response(status_code=200)
++        # InfBridge expects a JSON control acknowledgement, including for abort.
++        return ORJSONResponse(content={"status": "ok"}, status_code=200)
+     except Exception as e:
+         return _create_error_response(e)
+
+--- a/sglang/srt/utils/common.py
++++ b/sglang/srt/utils/common.py
+@@ -1433,7 +1433,9 @@
+     for route in request.app.routes:
+         match, child_scope = route.matches(request.scope)
+         if match == Match.FULL:
+-            return route.path, True
++            # FastAPI may wrap the matched route in _IncludedRouter.
++            matched = child_scope.get("route", route)
++            return getattr(matched, "path", getattr(route, "path", request.url.path)), True
+
+     return request.url.path, False
+
+--- a/mbridge/models/qwen3.py
++++ b/mbridge/models/qwen3.py
+@@ -27,4 +27,7 @@
+         return self._build_base_config(
+             # qwen3
+             qk_layernorm=True,
++            # Unfused TE has no context-parallel implementation. Use
++            # cuDNN for packed CP; keep the original CP1 backend.
++            attention_backend="fused" if self.mpu.cp_size > 1 else "unfused",
+         )
