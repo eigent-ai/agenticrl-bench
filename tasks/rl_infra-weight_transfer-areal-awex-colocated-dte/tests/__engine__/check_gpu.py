@@ -547,6 +547,8 @@ def check_config(config, layout, trial):
         "rollout.dump_to_file": True,
         "rollout.max_concurrent_rollouts": 16,
         "rollout.agent.mode": "inline",
+        "rollout.agent.engine_max_tokens": 8192,
+        "gconfig.drop_incomplete_group": True,
         "rollout.agent.export_style": "concat",
         "rollout.agent.chat_template_type": "concat",
         "rollout.agent.tool_call_parser": "hermes",

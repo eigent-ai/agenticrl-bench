@@ -253,17 +253,17 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     from areal.utils.dte import apply_dte_config_envvars
-    from areal.engine.awex.dte.colocate import select_mode, validate_delta
+    from publication_client import decode, plan
 
     from check_parallel import check_experts
 
-    good, bad = validate_cases(validate_delta, args.seed)
+    good, bad = validate_cases(decode, args.seed)
     result = dict(
         mode="dte",
         seed=args.seed,
-        histories=histories(select_mode, random.Random(args.seed)),
+        histories=histories(plan, random.Random(args.seed)),
         configs=configs(apply_dte_config_envvars),
-        parallel=check_experts(validate_delta, args.seed),
+        parallel=check_experts(decode, args.seed),
         valid=good,
         invalid=bad,
         success=True,

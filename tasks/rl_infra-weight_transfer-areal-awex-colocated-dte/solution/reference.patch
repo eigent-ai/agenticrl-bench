@@ -49,7 +49,7 @@ diff --git a/areal/engine/awex/adapters/megatron_adapter.py b/areal/engine/awex/
          tensors = list(parameters.values())
          names = list(parameters.keys())
          logger.info(
-@@ -1057,7 +1074,22 @@
+@@ -1057,8 +1074,23 @@
          except Exception:
              self.teardown_colocate_weight_update()
              raise
@@ -65,13 +65,14 @@ diff --git a/areal/engine/awex/adapters/megatron_adapter.py b/areal/engine/awex/
 +                timeout_s,
 +            )
          self._colocate_init_fingerprint = fingerprint
-+
+
 +    def commit_colocate_weight_update(self, version: int) -> None:
 +        with self._colocate_lock:
 +            self._publication.commit(version, self._delta_detector)
-
++
      def execute_colocate_weight_update(self, version: int) -> None:
          if self._colocate_init_fingerprint is None:
+             raise RuntimeError("AWEX colocation is not initialized")
 @@ -1122,6 +1154,8 @@
              "_parameters_meta",
              "_rank_info",
@@ -146,10 +147,10 @@ diff --git a/areal/engine/awex/adapters/sglang_adapter.py b/areal/engine/awex/ad
 +                timeout_s,
 +            )
          self._colocate_init_fingerprint = fingerprint
-+
+
 +    def commit_colocate_weight_update(self, version: int) -> None:
 +        self._publication.commit(version)
-
++
      def execute_colocate_weight_update(self, version: int) -> None:
          if self._colocate_init_fingerprint is None:
              raise RuntimeError("AWEX colocation is not initialized")
@@ -171,7 +172,7 @@ diff --git a/areal/engine/awex/dte/colocate.py b/areal/engine/awex/dte/colocate.
 new file mode 100644
 --- /dev/null
 +++ b/areal/engine/awex/dte/colocate.py
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,281 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Colocated DTE: decisions and source-frame checks shared by the live path."""
 +
@@ -406,8 +407,7 @@ new file mode 100644
 +    """Open via AWEX as usual. All readers check the frame before any writes."""
 +    import torch.distributed as dist
 +
-+    from awex.transfer.transfer_plan import slice_tensor
-+    from dte.core.colocate_protocol import apply_decoded_delta_colocate
++    from .sparse_exchange import exchange
 +
 +    device = reader._model_device
 +    group = reader.weights_update_group
@@ -446,27 +446,12 @@ new file mode 100644
 +    from awex.transfer.nccl_stream_batch import NcclColocateStreamBatchTransport
 +
 +    # The bounded full-model transport uses a different packed operand type.
-+    # Use AWEX's standard sparse schedule, reusing its per-reader streams.
++    # Use AWEX's recursive P2P scheduler, reusing its per-reader streams.
 +    if not hasattr(reader, "_dte_transport"):
 +        reader._dte_transport = NcclColocateStreamBatchTransport(
 +            reader.transfer_rank, reader.infer_world_size
 +        )
-+    apply_decoded_delta_colocate(
-+        transfer_rank=reader.transfer_rank,
-+        world_size=reader.infer_world_size,
-+        send_plan=reader.send_transfer_plan,
-+        recv_plan=reader.transfer_plan,
-+        train_to_infer_device_mapping=reader.train_to_infer_device_mapping,
-+        infer_to_train_device_mapping=reader.infer_to_train_device_mapping,
-+        weights_update_group=group,
-+        decoded=decoded,
-+        recv_params=reader.parameters,
-+        device=device,
-+        schedule_fn=reader._dte_transport.execute_recursive_partition_stream_transfer,
-+        slice_fn=slice_tensor,
-+        rank_coordinate=reader.rank_coordinate,
-+        step_id=version,
-+    )
++    exchange(reader, decoded, version)
 +    if device.type == "cuda":
 +        torch.cuda.synchronize(device)
 diff --git a/areal/engine/awex/dte/delta_config.py b/areal/engine/awex/dte/delta_config.py
@@ -480,7 +465,7 @@ diff --git a/areal/engine/awex/dte/delta_config.py b/areal/engine/awex/dte/delta
 
      @classmethod
      def from_env(cls) -> DTERuntimeConfig:
-@@ -130,12 +131,28 @@
+@@ -130,6 +131,12 @@
                  strip_value=True,
              ),
              anchor_interval=anchor_interval,
@@ -493,10 +478,10 @@ diff --git a/areal/engine/awex/dte/delta_config.py b/areal/engine/awex/dte/delta
          )
 
      @property
-     def enabled(self) -> bool:
+@@ -137,6 +144,16 @@
          """Whether sparse separated-card transfer is explicitly enabled."""
          return self.separation_weight_update and self.delta_transfer
-+
+
 +    @property
 +    def colocated(self) -> bool:
 +        if (
@@ -506,9 +491,255 @@ diff --git a/areal/engine/awex/dte/delta_config.py b/areal/engine/awex/dte/delta
 +        ):
 +            raise ValueError("Conflicting DTE topologies")
 +        return self.delta_transfer and self.colocate_weight_update
-
++
      def create_delta_tracker(self):
          """Create the sender-side tracker without making DTE a base dependency."""
+         try:
+diff --git a/areal/engine/awex/dte/sparse_exchange.py b/areal/engine/awex/dte/sparse_exchange.py
+new file mode 100644
+--- /dev/null
++++ b/areal/engine/awex/dte/sparse_exchange.py
+@@ -0,0 +1,240 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A sparse, bidirectional AWEX exchange on the inference process group.
++
++The peer contract is indexed by the *intersection*, not either endpoint's
++storage. This lets a PP/TP reader patch a strided view directly. No other
++reader needs a copy of our IPC mapping or a full train-side base tensor.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import math
++
++import torch
++import torch.distributed as dist
++
++
++def _signature(ops):
++    # Endpoints must agree on the wire order, not just the number of slots.
++    spec = [
++        (
++            op.send_rank,
++            op.recv_rank,
++            op.send_shard_meta.name,
++            op.recv_shard_meta.name,
++            tuple(op.send_offset),
++            tuple(op.recv_offset),
++            tuple(op.overlap_shape),
++        )
++        for op in ops
++    ]
++    digest = hashlib.blake2b(repr(spec).encode(), digest_size=8).digest()
++    return int.from_bytes(digest, "little", signed=True)
++
++
++def _project(op, decoded):
++    """Produce (slot code, indices, values) from one validated source frame.
++
++    0 = unchanged, -1 = dense region, k > 0 = k changed coordinates.
++    Never densify a sparse tensor to project it, even for a replicated view.
++    """
++    key = op.send_shard_meta.name
++    if key in decoded.dense:
++        return -1, None, decoded.dense[key][op.train_slices].reshape(-1)
++    if key not in decoded.sparse:
++        return 0, None, None
++
++    idx, values = decoded.sparse[key]
++    src = op.send_shard_meta.shape
++    shape = op.overlap_shape
++    if math.prod(shape) > 2**31:
++        raise ValueError("region exceeds int32 wire range")
++    if tuple(src) != tuple(shape):
++        # Decompose only the changed source coordinates. Filtering an ordered
++        # row-major sequence onto a rectangle preserves strict order.
++        remaining = idx.long()
++        inside = torch.ones_like(remaining, dtype=torch.bool)
++        local = torch.zeros_like(remaining)
++        stride = 1
++        for axis in reversed(range(len(shape))):
++            coord = remaining.remainder(src[axis]) - op.send_offset[axis]
++            remaining = remaining.div(src[axis], rounding_mode="floor")
++            inside &= (coord >= 0) & (coord < shape[axis])
++            local += coord * stride
++            stride *= shape[axis]
++        take = inside.nonzero(as_tuple=True)[0]
++        idx = local.index_select(0, take)
++        values = values.index_select(0, take)
++    if not idx.numel():
++        return 0, None, None
++    return idx.numel(), idx.int(), values
++
++
++def _pack(ops, decoded, version, device):
++    # All sends originate in our own storage, never from imported IPC memory.
++    slots = [_project(op, decoded) for op in ops]
++    header = torch.tensor(
++        [version, _signature(ops), *(n for n, _, _ in slots)],
++        device=device,
++        dtype=torch.int64,
++    )
++    payload = []
++    for col in (1, 2):
++        pieces = [slot[col] for slot in slots if slot[col] is not None]
++        if pieces:
++            payload.append(torch.cat(pieces))
++    return [header], payload
++
++
++def _allocate(ops, header, version, device):
++    fields = header.tolist()
++    if fields[:2] != [version, _signature(ops)]:
++        raise ValueError("unexpected peer version or plan")
++    sizes = fields[2:]
++    count = volume = 0
++    for op, n in zip(ops, sizes, strict=True):
++        area = math.prod(op.overlap_shape)
++        if n < -1 or n > area:
++            raise ValueError("bad peer element count")
++        count += max(n, 0)
++        volume += area if n < 0 else n
++    buffers = []
++    if count:
++        buffers.append(torch.empty(count, dtype=torch.int32, device=device))
++    if volume:
++        buffers.append(torch.empty(volume, dtype=torch.bfloat16, device=device))
++    return sizes, buffers
++
++
++def _unpack(ops, sizes, buffers):
++    a = b = 0
++    for op, n in zip(ops, sizes, strict=True):
++        if not n:
++            yield op, 0, None, None
++            continue
++        length = n if n > 0 else math.prod(op.overlap_shape)
++        idx = buffers[0][a : a + n] if n > 0 else None
++        yield op, n, idx, buffers[-1][b : b + length]
++        a += max(n, 0)
++        b += length
++
++
++def _guard(group, device, fn):
++    # No rank advances (or mutates the model) on a failed peer preflight.
++    problem = result = None
++    try:
++        result = fn()
++    except Exception as exc:
++        problem = exc
++    flag = torch.tensor([int(problem is not None)], device=device, dtype=torch.int32)
++    dist.all_reduce(flag, group=group)
++    if flag.item():
++        raise RuntimeError("invalid transfer on at least one reader") from problem
++    return result
++
++
++def _put(view, idx, values):
++    if idx is None:
++        view.copy_(values.view(view.shape))
++    elif view.is_contiguous():
++        view.view(-1).index_copy_(0, idx.long(), values)
++    else:
++        coords = []
++        flat = idx.long()
++        for size in reversed(view.shape):
++            coords.append(flat.remainder(size))
++            flat = flat.div(size, rounding_mode="floor")
++        view[tuple(reversed(coords))] = values
++
++
++def exchange(reader, decoded, version):
++    """Use the inference PG only. Each reader doubles as its paired writer."""
++    rank = reader.transfer_rank
++    group = reader.weights_update_group
++    device = reader._model_device
++    schedule = reader._dte_transport.execute_recursive_partition_stream_transfer
++
++    def prepare():
++        sends = dict(reader.send_transfer_plan.operations)
++        recvs = {
++            reader.train_to_infer_device_mapping[writer]: ops
++            for writer, ops in reader.transfer_plan.operations.items()
++        }
++        local = sends.pop(rank, [])
++        if _signature(local) != _signature(recvs.pop(rank, [])):
++            raise ValueError("local IPC operations disagree")
++        local_slots = [(op, *_project(op, decoded)) for op in local]
++        outgoing = {p: _pack(ops, decoded, version, device) for p, ops in sends.items()}
++        incoming = {
++            p: [torch.empty(2 + len(ops), dtype=torch.int64, device=device)]
++            for p, ops in recvs.items()
++        }
++        return sends, recvs, local_slots, outgoing, incoming
++
++    sends, recvs, local, outgoing, incoming = _guard(group, device, prepare)
++
++    def route(outbound, inbound):
++        def requests(frames, plans, fn):
++            return {
++                peer: [
++                    (plans[peer][0], dist.P2POp(fn, tensor, peer, group=group))
++                    for tensor in tensors
++                ]
++                for peer, tensors in frames.items()
++                if tensors
++            }
++
++        if sends or recvs:
++            schedule(
++                rank,
++                reader.infer_world_size,
++                requests(outbound, sends, dist.isend),
++                requests(inbound, recvs, dist.irecv),
++                group,
++                reader.rank_coordinate,
++                version,
++            )
++
++    route({p: h for p, (h, _) in outgoing.items()}, incoming)
++    received = _guard(
++        group,
++        device,
++        lambda: {
++            p: _allocate(recvs[p], header[0], version, device)
++            for p, header in incoming.items()
++        },
++    )
++    route(
++        {p: body for p, (_, body) in outgoing.items()},
++        {p: body for p, (_, body) in received.items()},
++    )
++
++    def stage():
++        patches = list(local)
++        for p, (sizes, buffers) in received.items():
++            patches.extend(_unpack(recvs[p], sizes, buffers))
++        checks = []
++        writes = []
++        for op, n, idx, values in patches:
++            view = reader.parameters[op.recv_shard_meta.name][op.inf_slices]
++            if (
++                tuple(view.shape) != tuple(op.overlap_shape)
++                or view.dtype != torch.bfloat16
++            ):
++                raise ValueError("unsupported destination")
++            if not n:
++                continue
++            if n > 0:
++                checks.append(
++                    (idx[0] >= 0)
++                    & (idx[-1].long() < view.numel())
++                    & (idx[1:] > idx[:-1]).all()
++                )
++            writes.append((view, idx, values))
++        if checks and not torch.stack(checks).all().item():
++            raise ValueError("corrupt peer indices")
++        return writes
++
++    for view, idx, vals in _guard(group, device, stage):
++        _put(view, idx, vals)
 diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
 --- a/areal/engine/megatron_engine.py
 +++ b/areal/engine/megatron_engine.py
@@ -862,7 +1093,7 @@ diff --git a/areal/v2/inference_service/sglang/scheduler.py b/areal/v2/inference
 diff --git a/areal/v2/training_service/worker/awex.py b/areal/v2/training_service/worker/awex.py
 --- a/areal/v2/training_service/worker/awex.py
 +++ b/areal/v2/training_service/worker/awex.py
-@@ -176,11 +176,30 @@
+@@ -176,12 +176,31 @@
                  training_world_size=adapter.parallelism_strategy["world_size"]
              )
 
@@ -872,7 +1103,7 @@ diff --git a/areal/v2/training_service/worker/awex.py b/areal/v2/training_servic
              lambda: submit_to_engine_thread("execute_colocate_weight_update", action),
              return_result=False,
          )
-+
+
 +        if isinstance(response, tuple) or response.status_code != 200:
 +            return response
 +        return flask_module.jsonify(status="success", version=version)
@@ -891,9 +1122,10 @@ diff --git a/areal/v2/training_service/worker/awex.py b/areal/v2/training_servic
 +        if isinstance(response, tuple) or response.status_code != 200:
 +            return response
 +        return flask_module.jsonify(status="success", version=version)
-
++
      @bp.route("/release_memory", methods=["POST"])
      def release_memory():
+         data = flask_module.request.get_json(force=True)
 diff --git a/areal/v2/weight_update/controller/controller.py b/areal/v2/weight_update/controller/controller.py
 --- a/areal/v2/weight_update/controller/controller.py
 +++ b/areal/v2/weight_update/controller/controller.py
@@ -1073,20 +1305,20 @@ diff --git a/areal/v2/weight_update/gateway/app.py b/areal/v2/weight_update/gate
          timeout_s = config.update_timeout_s
          start = time.monotonic()
 
+-        try:
+-            if pair_info.colocate:
+-                await _colocate_execute_weight_update(
 +        if pair_info.colocate:
 +            return await publisher.update(
 +                pair_info,
 +                body.version,
 +                lambda: _colocate_execute_weight_update(
-+                    pair_info, body.version, session, timeout_s
-+                ),
-+            )
-         try:
--            if pair_info.colocate:
--                await _colocate_execute_weight_update(
--                    pair_info, body.version, session, timeout_s
+                     pair_info, body.version, session, timeout_s
 -                )
 -            elif pair_info.mode == "disk":
++                ),
++            )
++        try:
 +            if pair_info.mode == "disk":
                  await _disk_transfer_weights(
                      pair_info, body.version, session, timeout_s

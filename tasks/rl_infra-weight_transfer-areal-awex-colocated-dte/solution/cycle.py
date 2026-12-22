@@ -26,9 +26,9 @@ from awex.meta.meta_server import MetaServerClient, start_meta_server, stop_meta
 from awex.meta.train_meta_resolver import McoreParamMetaResolver
 from awex.models.qwen3 import CONFIG
 from awex.sharding.rank_info import RankInfo
+from awex.transfer import nccl_stream_batch
 from awex.transfer.transfer_plan import TransferPlanBuilder
 from layouts import TOPO
-from my_tests.test_gloo import schedule
 from qwen_fingerprint import Shape, fingerprint, schema
 from test_instrumentation import materialize
 
@@ -288,10 +288,18 @@ def cycle(addr, r, label, m, n, w, singleton):
     obs = []
     obj, targets = reader_weights(n, r, w)
     traffic = [0]
+    # Use AWEX's production partitioning, peer order, P2POp batching and
+    # waits. Gloo has no CUDA streams or asynchronous device work to drain.
+    host = NS(create_stream=lambda: None, synchronize=lambda: None)
+    with patch.object(nccl_stream_batch, "device_util", host):
+        transport = nccl_stream_batch.NcclColocateStreamBatchTransport(r, 2)
 
     def measure(rank, world, sends, recvs, grp, coord, step):
         traffic[0] += sum(op.tensor.nbytes for ops in sends.values() for _, op in ops)
-        return schedule(rank, world, sends, recvs, grp, coord, step)
+        with patch.object(nccl_stream_batch, "device_util", host):
+            return transport.execute_recursive_partition_stream_transfer(
+                rank, world, sends, recvs, grp, coord, step
+            )
 
     reader = NS(
         _model_device=torch.device("cpu"),
