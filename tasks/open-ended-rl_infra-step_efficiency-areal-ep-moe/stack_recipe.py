@@ -3,6 +3,17 @@ import sys
 from pathlib import Path
 
 
+# The upstream image recreates its Python environment. Its lockfile installs
+# flashinfer-python but omits the offline kernels for the SGLang workers.
+FLASHINFER = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.18"
+KERNELS = {
+    "flashinfer_cubin-0.6.18-py3-none-any.whl":
+        "2dd65c0fcfc6bc44c67f148530de5372979c2e3d260e47935730f94156d4d873",
+    "flashinfer_jit_cache-0.6.18%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl":
+        "428a47a554ade93c30a818e142b781df58582bf056bab94611fb4c906cc366bf",
+}
+
+
 def recipe(path):
     original = path.read_text()
     start = original.index("FROM ${SGLANG_BASE_IMAGE} AS sglang-deps")
@@ -16,7 +27,13 @@ def recipe(path):
         if result.count(old) != 1:
             raise ValueError(f"Unexpected upstream architecture setting {old}")
         result = result.replace(old, new)
-    return result
+    wheels = " ".join(f"'{FLASHINFER}/{name}#sha256={digest}'" for name, digest in KERNELS.items())
+    return result + (
+        f"\nRUN uv pip install --no-cache --no-deps {wheels}\n"
+        "RUN python -c 'from importlib.metadata import version; "
+        "assert version(\"flashinfer-python\") == version(\"flashinfer-cubin\") == \"0.6.18\"; "
+        "assert version(\"flashinfer-jit-cache\") == \"0.6.18+cu130\"'\n"
+    )
 
 
 if __name__ == "__main__":

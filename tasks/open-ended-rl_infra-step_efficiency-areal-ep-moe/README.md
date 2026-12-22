@@ -24,10 +24,17 @@ Prepare the dependency layer on a trusted build host with Docker, Git, Python,
 and enough scratch space for the model snapshot, its staged copy and Docker
 layers. Use the same immutable runtime on the agent and verifier hosts. It
 must include Python 3.12, a CUDA 13 toolchain capable of compiling for SM103,
-PyTorch with BF16 grouped_mm and backward, NCCL, SGLang 0.5.20, Megatron-Core
+PyTorch with BF16 grouped_mm and backward, NCCL, SGLang 0.5.20 with offline
+FlashInfer support for SM103, Megatron-Core
 0.19.0, Megatron Bridge 0.6.0, AWEX 0.9.0, DeepEP, Transformer Engine, Ray,
 the pinned AReaL math-agent dependencies and util-linux runuser. The pinned
 AReaL Dockerfile, pyproject.toml and uv.lock describe the SGLang runtime.
+The default recipe adds the [FlashInfer 0.6.18 release kernels](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.6.18)
+for Linux x86-64 and CUDA 13.0. The cubin and JIT cache wheels total about
+2.6 GB compressed. A custom base must also provide offline kernels. AReaL
+defaults to FlashAttention 3, which SGLang rejects on SM103. All three
+variants explicitly select Triton attention for the hybrid GDN model.
+The native SGLang MoE path can still use FlashInfer kernels.
 Supply a compatible stack by registry digest, or leave STACK_IMAGE unset to build the pinned upstream SGLang runtime recipe with SM103 extension targets. The latter needs network access during preparation. Archive the resulting image for repeat trials because the upstream recipe includes moving package sources. Neither stack path has been exercised on eight B300s here.
 
 ```bash

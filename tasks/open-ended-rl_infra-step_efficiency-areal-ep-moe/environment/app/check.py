@@ -23,7 +23,7 @@ for package, expected in {"megatron-core": "0.19.0", "megatron-bridge": "0.6.0",
         raise RuntimeError(f"Expected {package}=={expected}, got {version(package)}")
 if not hasattr(torch.nn.functional, "grouped_mm"):
     raise RuntimeError("Layer control requires autograd-enabled grouped_mm")
-for module in ("areal", "megatron.core", "sglang", "awex", "deep_ep", "ray"):
+for module in ("areal", "megatron.core", "sglang", "flashinfer", "awex", "deep_ep", "ray"):
     if importlib.util.find_spec(module) is None:
         raise RuntimeError(f"Missing dependency: {module}")
 p = Path("/opt/model")

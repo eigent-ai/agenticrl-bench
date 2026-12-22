@@ -3,7 +3,7 @@ ARG EP_BASE=ep-bench-deps:sm103-v1
 FROM ${EP_BASE}
 USER root
 ENV PYTHONPATH=/opt/areal HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WANDB_MODE=disabled \
-    PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
+    FLASHINFER_NO_DOWNLOAD=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1
 WORKDIR /app
 COPY bridge.py /tmp/bridge.py
 RUN python /tmp/bridge.py /opt/areal && rm /tmp/bridge.py && \

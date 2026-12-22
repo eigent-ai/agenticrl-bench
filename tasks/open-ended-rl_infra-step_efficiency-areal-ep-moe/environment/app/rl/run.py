@@ -44,6 +44,9 @@ def config_overrides(args, run):
         "actor.optimizer.warmup_steps=0", "rollout.max_head_offpolicyness=0",
         "rollout.max_concurrent_rollouts=32", "rollout.queue_size=512",
         "memory_profiler.profile_steps=[]", "rollout.backend=sglang:d1t8p1",
+        # Blackwell hybrid GDN rejects both AReaL's default FA3 and
+        # FlashInfer attention in SGLang 0.5.20. Use the same backend in all arms.
+        "+sglang.attention_backend=triton",
         "+sglang.dp_size=8", "+sglang.ep_size=8", "+sglang.enable_dp_attention=true",
         "actor.scheduling_spec.0.cmd=python -m ep_worker",
         "allocation_mode='megatron[actor]:(attn:d4p1t2c1|ffn:d1e8)|sglang[rollout]:d1t8p1'",

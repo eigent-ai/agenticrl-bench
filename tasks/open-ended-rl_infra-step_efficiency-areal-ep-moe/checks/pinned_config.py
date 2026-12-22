@@ -19,6 +19,15 @@ def main():
     parser.add_argument("--structured", action="store_true",
                         help="also run the actual AReaL config loader (requires its CPU dependencies)")
     args = parser.parse_args()
+    dockerfile = args.areal_archive / "Dockerfile"
+    if dockerfile.is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from stack_recipe import KERNELS, recipe
+
+        runtime = recipe(dockerfile).rsplit("FROM ", 1)[-1]
+        assert runtime.startswith("sglang-inference AS sglang-runtime")
+        for name, digest in KERNELS.items():
+            assert runtime.count(f"{name}#sha256={digest}") == 1
     if args.structured:
         sys.path.insert(0, str(args.areal_archive.resolve()))
         from areal.api.cli_args import load_expr_config
@@ -40,9 +49,11 @@ def main():
                         ["--config", str(directory / "dapo-math_grpo_qwen3_5_cpu_staged.yaml"),
                          *config_overrides(values, Path(work))], MultiTurnGRPOConfig)
                     assert resolved.actor.megatron.moe_token_dispatcher_type == cfg.actor.megatron.moe_token_dispatcher_type
+                    assert resolved.sglang.attention_backend == "triton"
             assert cfg.actor.scheduling_spec[0].cmd == "python -m ep_worker"
             assert cfg.actor.grad_reduce_dtype == cfg.actor.megatron.main_grads_dtype == "float32"
             assert cfg.sglang.ep_size == cfg.sglang.dp_size == 8 and cfg.sglang.enable_dp_attention
+            assert cfg.sglang.attention_backend == "triton"
             assert cfg.actor.path == cfg.sglang.model_path == cfg.tokenizer_path == "/opt/model"
             assert cfg.train_dataset.batch_size * cfg.gconfig.n_samples == 512
             assert cfg.sglang.context_length == context and cfg.gconfig.max_tokens == context - 1
