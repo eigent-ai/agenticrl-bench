@@ -1,0 +1,1152 @@
+diff --git a/areal/api/cli_args.py b/areal/api/cli_args.py
+index a37e6ad18..1c7c7b856 100644
+--- a/areal/api/cli_args.py
++++ b/areal/api/cli_args.py
+@@ -936,6 +936,31 @@ class FP8EngineConfig:
+         },
+     )
+ 
++    def apply_to(self, transformer_config: Any) -> None:
++        """Apply the same precision settings to MCore and Bridge providers."""
++        unprefixed = {
++            "tp_only_amax_red",
++            "first_last_layers_bf16",
++            "num_layers_at_start_in_bf16",
++            "num_layers_at_end_in_bf16",
++        }
++        for option in fields(self):
++            if option.name == "direct_convert":
++                # AReaL's export policy, not a TransformerEngine option.
++                continue
++            target = (
++                "fp8"
++                if option.name == "mode"
++                else option.name
++                if option.name in unprefixed
++                else f"fp8_{option.name}"
++            )
++            if hasattr(transformer_config, target):
++                setattr(transformer_config, target, getattr(self, option.name))
++            else:
++                logger.warning("Unknown FP8 field in TransformerConfig: %s", target)
++
++
+ @dataclass
+ class CPUStagedOffloadConfig:
+     """Bounded GPU staging for CPU-resident Megatron optimizer state."""
+@@ -2825,6 +2850,12 @@ class SGLangConfig:
+     cuda_graph_max_bs: int | None = None
+     cuda_graph_bs: list[int] | None = None
+     torchao_config: str = ""
++    fp8_gemm_runner_backend: str | None = field(
++        default=None,
++        metadata={
++            "help": "SGLang FP8 GEMM backend. Qwen3.5 AWEX block-FP8 supports 'triton' or 'deep_gemm'; packed DeepGEMM scales are rebuilt after each weight update."
++        },
++    )
+     enable_nan_detection: bool = False
+     enable_p2p_check: bool = False
+     triton_attention_reduce_in_fp32: bool = False
+@@ -2986,6 +3017,10 @@ class SGLangConfig:
+     @staticmethod
+     def build_cmd_from_args(args: dict[str, Any]):
+         args = dict(args)
++        # SGLang's CLI spelling differs from its ServerArgs field name.
++        backend = args.pop("fp8_gemm_runner_backend", None)
++        if backend is not None:
++            args["fp8_gemm_backend"] = backend
+         if pkg_version.is_version_greater_or_equal("sglang", "0.5.20"):
+             if args.get("torchao_config"):
+                 raise ValueError(
+@@ -3035,6 +3070,8 @@ class SGLangConfig:
+             )
+         # Map "all-linear" to "all"
+         args: dict = conf_as_dict(sglang_config)
++        if args.get("fp8_gemm_runner_backend") is None:
++            args.pop("fp8_gemm_runner_backend", None)
+         # build_args also accepts DictConfig, which bypasses __post_init__.
+         limits = args.get("limit_mm_data_per_request")
+         SGLangConfig._validate_mm_limits(limits)
+diff --git a/areal/engine/awex/adapters/megatron_adapter.py b/areal/engine/awex/adapters/megatron_adapter.py
+index c8cac3939..fd4ac3542 100644
+--- a/areal/engine/awex/adapters/megatron_adapter.py
++++ b/areal/engine/awex/adapters/megatron_adapter.py
+@@ -202,6 +202,18 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
+ 
+             infer_conf["hf_config"] = SimpleNamespace(**infer_conf["hf_config"])
+ 
++        from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy
++
++        fp8_policy = None
++        if self._engine.hf_config.architectures[0] in Qwen35FP8Policy.architectures:
++            fp8_policy = Qwen35FP8Policy.from_config(infer_conf.get("hf_config", {}))
++            if fp8_policy is not None:
++                if self._dte_config.enabled:
++                    raise ValueError(
++                        "Qwen3.5 FP8 AWEX requires full weight transfer; disable DTE delta transfer"
++                    )
++                Qwen35FP8Policy.register_awex()
++
+         if self._engine.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]:
+             from awex.models.qwen4_exp import register_qwen4_exp_awex
+ 
+@@ -237,6 +249,8 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
+             _EngineShim(self._engine), self._engine.hf_config, infer_conf
+         )
+         self._parameters_meta = resolver.get_parameters_meta()
++        if fp8_policy is not None:
++            fp8_policy.validate_metadata(self._parameters_meta)
+         self._rank_info = get_rank_info_extractor("mcore")()
+         self._weight_converter = get_train_weights_converter(
+             "mcore",
+diff --git a/areal/engine/awex/adapters/sglang_adapter.py b/areal/engine/awex/adapters/sglang_adapter.py
+index 71c7a5918..8ca4f2f26 100644
+--- a/areal/engine/awex/adapters/sglang_adapter.py
++++ b/areal/engine/awex/adapters/sglang_adapter.py
+@@ -333,6 +333,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         self._legacy_instance_local_rank: int | None = None
+         self._legacy_infer_params_meta = None
+         self._legacy_infer_conf: dict | None = None
++        self._qwen35_fp8_receiver = None
+         self._qwen4_frozen_contract = None
+         self._qwen4_frozen_binder = None
+         self._qwen4_parameter_identity = None
+@@ -585,7 +586,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+             )
+         return self._weight_converter
+ 
+-    def _iter_hf_params(self, rank_info: RankInfo):
++    def _iter_hf_params(
++        self,
++        rank_info: RankInfo,
++        *,
++        metadata_only: bool = False,
++        for_export: bool = False,
++    ):
+         """Yield parameters in the canonical layout selected by training."""
+         if self._parameter_layout == "hf":
+             for name, param in self._get_model().named_parameters():
+@@ -596,7 +603,17 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         converted_names: set[str] = set()
+         embed_tensor: torch.Tensor | None = None
+ 
+-        for name, param in self._get_model().named_parameters():
++        parameters = self._get_model().named_parameters()
++        if self._qwen35_fp8_receiver is not None:
++            self._qwen35_fp8_receiver.validate_storage(self._get_model())
++            parameters = (
++                self._qwen35_fp8_receiver.export_parameters()
++                if for_export
++                else self._qwen35_fp8_receiver.named_parameters(
++                    metadata_only=metadata_only
++                )
++            )
++        for name, param in parameters:
+             for hf_name, hf_tensor in converter.convert_param(name, param.data):
+                 converted_names.add(hf_name)
+                 if hf_name == "model.embed_tokens.weight":
+@@ -613,6 +630,27 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+             yield "lm_head.weight", embed_tensor
+ 
+     def _compute_legacy_local_raw_meta(self) -> dict:
++        if self._qwen35_fp8_receiver is not None:
++            # AWEX's resolver discovers parameters from the runtime model. Packed
++            # DeepGEMM scales instead describe plain receive buffers on the wire.
++            rank_info = get_sglang_rank_info(
++                self._get_model_context(), engine_rank=self._legacy_engine_rank or 0
++            )
++            return {
++                "rank_info": rank_info,
++                "model_arch_name": self._get_model_arch_name(),
++                "params_meta": [
++                    {
++                        "name": name,
++                        "numel": param.numel(),
++                        "shape": tuple(param.shape),
++                        "dtype": str(param.dtype).removeprefix("torch."),
++                    }
++                    for name, param in self._iter_hf_params(
++                        rank_info, metadata_only=True
++                    )
++                ],
++            }
+         return InferParamMetaResolver._get_model_param_info(
+             "sglang",
+             self._scheduler.server_args,
+@@ -713,9 +751,47 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         ):
+             raise RuntimeError("Qwen4Exp metadata requires matching frozen contracts")
+         if self._legacy_infer_params_meta is None:
++            fp8_policy = self._configure_qwen35_fp8()
+             self._legacy_infer_params_meta = self._build_legacy_instance_params_meta()
++            if fp8_policy is not None:
++                fp8_policy.validate_metadata(self._legacy_infer_params_meta)
+         return self._legacy_infer_params_meta
+ 
++    def _configure_qwen35_fp8(self):
++        from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy, Qwen35FP8Receiver
++
++        if self._get_model_arch_name() not in Qwen35FP8Policy.architectures:
++            return None
++        policy = Qwen35FP8Policy.from_config(self._get_awex_hf_config())
++        if policy is not None:
++            if self._dte_config.enabled:
++                raise ValueError(
++                    "Qwen3.5 FP8 AWEX requires full weight transfer; disable DTE delta transfer"
++                )
++            policy.validate_runtime(self._get_model(), self._scheduler.server_args)
++            policy.register_awex()
++            converter = self._get_weight_converter(self._build_rank_info())
++            weight_names: set[str] = set()
++            for name, parameter in self._get_model().named_parameters():
++                if name.endswith("_scale_inv"):
++                    continue
++                for canonical, tensor in converter.convert_param(name, parameter.data):
++                    if canonical.endswith("_scale_inv"):
++                        continue
++                    expected_fp8 = policy.quantizes(canonical)
++                    if expected_fp8 != (tensor.dtype == torch.float8_e4m3fn):
++                        raise ValueError(
++                            f"Qwen3.5 AWEX precision mismatch for {canonical}: got {tensor.dtype}, FP8 expected={expected_fp8}"
++                        )
++                    if expected_fp8:
++                        weight_names.add(name)
++            if self._qwen35_fp8_receiver is None:
++                self._qwen35_fp8_receiver = Qwen35FP8Receiver(
++                    self._get_model(), weight_names
++                )
++            self._qwen35_fp8_receiver.validate_storage(self._get_model())
++        return policy
++
+     def get_weight_metadata(self, parameter_layout: str = "hf") -> list[ParameterMeta]:
+         if self._legacy_engine_rank is not None:
+             return self._get_legacy_weight_metadata()
+@@ -727,13 +803,18 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+                 f"{self._parameter_layout}, got {parameter_layout}"
+             )
+         self._parameter_layout = parameter_layout
++        fp8_policy = self._configure_qwen35_fp8()
++        if fp8_policy is not None and parameter_layout != "awex":
++            raise ValueError("Qwen3.5 FP8 requires the native AWEX parameter layout")
+         rank_info = self._build_rank_info()
+         strategy = self._build_sharding_strategy(rank_info)
+         self._rank_info = rank_info
+ 
+         metadata: list[ParameterMeta] = []
+ 
+-        for hf_name, local_tensor in self._iter_hf_params(rank_info):
++        for hf_name, local_tensor in self._iter_hf_params(
++            rank_info, metadata_only=True
++        ):
+             local_shape = tuple(local_tensor.shape)
+             sharding_type, sharding_dim, num_shards = strategy.get_sharding_strategy(
+                 hf_name
+@@ -800,6 +881,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+                 )
+             )
+ 
++        if fp8_policy is not None:
++            fp8_policy.validate_metadata(metadata)
+         return metadata
+ 
+     def get_local_shard_parameters(
+@@ -817,8 +900,18 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         return local_params
+ 
+     def save_parameters(self, save_path: str, names: list[str] | None = None) -> None:
+-        params = self.get_local_shard_parameters(names)
+-        cpu_params = {k: v.detach().cpu().clone() for k, v in params.items()}
++        if self._qwen35_fp8_receiver is None:
++            params = self.get_local_shard_parameters(names)
++            cpu_params = {k: v.detach().cpu().clone() for k, v in params.items()}
++            torch.save(cpu_params, save_path)
++            return
++        required = set(names) if names else None
++        rank_info = self._rank_info or self._build_rank_info()
++        cpu_params = {
++            name: tensor.detach().cpu().clone()
++            for name, tensor in self._iter_hf_params(rank_info, for_export=True)
++            if required is None or name in required
++        }
+         torch.save(cpu_params, save_path)
+ 
+     def randomize_parameters(self) -> None:
+@@ -916,6 +1009,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         if self._weights_update_group_gloo is None:
+             raise RuntimeError("Gloo weight update group is not initialized")
+ 
++        if self._qwen35_fp8_receiver is not None:
++            self._qwen35_fp8_receiver.validate_storage(self._get_model())
+         params = self.get_local_shard_parameters()
+         recv_ops, non_contiguous_pairs, _ = nccl_build_recv_ops(
+             params,
+@@ -932,6 +1027,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         for original, contiguous in non_contiguous_pairs:
+             original.copy_(contiguous)
+ 
++        self._finish_qwen35_fp8_update(version)
+         current_platform.synchronize()
+         dist.barrier(group=self._weights_update_group_gloo)
+ 
+@@ -1161,7 +1257,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         )
+         reader = _DeviceBoundWeightsReader(
+             engine_name="sglang",
+-            model=self._get_model(),
++            model=self._qwen35_fp8_receiver or self._get_model(),
+             model_context=self._get_model_context(),
+             infer_conf=self._legacy_infer_conf,
+             engine_rank=self._legacy_engine_rank,
+@@ -1190,6 +1286,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         """Execute one v1 native AWEX colocate reader update."""
+         if not self._initialized:
+             raise RuntimeError("Legacy SGLang AWEX adapter is not initialized")
++        if self._qwen35_fp8_receiver is not None:
++            self._qwen35_fp8_receiver.validate_storage(self._get_model())
+         reader = self._ensure_reader()
+         if self._qwen4_frozen_contract is not None:
+             identity = tuple(
+@@ -1202,9 +1300,20 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+                 )
+             reader.weight_converter.refresh_frozen_contract()
+         reader.update_weights(step_id=version)
++        self._finish_qwen35_fp8_update(version)
+         self._rebuild_derived_weights()
+         logger.info("Legacy SGLang weight update completed: version=%d", version)
+ 
++    def _finish_qwen35_fp8_update(self, version: int) -> None:
++        if self._qwen35_fp8_receiver is None:
++            return
++        self._qwen35_fp8_receiver.finish_update()
++        logger.info(
++            "Qwen3.5 FP8 runtime ready: version=%d backend=%s",
++            version,
++            self._scheduler.server_args.fp8_gemm_runner_backend,
++        )
++
+     def _rebuild_derived_weights(self) -> None:
+         model = self._get_model()
+         reshuffled = _reapply_aiter_moe_layout(model)
+@@ -1388,6 +1497,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+         torch.cuda.synchronize()
+         deserialized_weights = dict(zip(names, tensors))
+ 
++        if self._qwen35_fp8_receiver is not None:
++            self._qwen35_fp8_receiver.validate_storage(self._get_model())
+         recv_parameters = self.get_local_shard_parameters()
+ 
+         rank_info = self._build_rank_info()
+@@ -1408,6 +1519,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
+             step_id=version,
+         )
+ 
++        self._finish_qwen35_fp8_update(version)
+         done_key = f"colocate_done_rank{paired_train_rank}_{version}"
+         client.put(
+             f"{kv_store_url}/weight_meta/{pair_name}/{done_key}",
+diff --git a/tmp/harden_fix_patch.WpVZtK/sol/areal/engine/awex/qwen3_5_fp8.py b/areal/engine/awex/qwen3_5_fp8.py
+new file mode 100644
+index 000000000..77053a53c
+--- /dev/null
++++ b/areal/engine/awex/qwen3_5_fp8.py
+@@ -0,0 +1,525 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Qwen3.5 block-FP8 policy and AWEX converter registration.
++
++Layout conversion remains owned by AWEX. Quantization happens afterwards,
++so scales describe the same final-layout shards as the transmitted weights.
++"""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Iterator
++from typing import Any
++
++import torch
++
++
++class Qwen35FP8Policy:
++    """E4M3 weights with dynamic activations and ordinary FP32 128x128 scales."""
++
++    block_size = 128
++    architectures = (
++        "Qwen3_5ForCausalLM",
++        "Qwen3_5ForConditionalGeneration",
++    )
++    _projections = {
++        "q_proj",
++        "k_proj",
++        "v_proj",
++        "qkv_proj",
++        "o_proj",
++        "in_proj_qkv",
++        "in_proj_z",
++        "in_proj_qkvz",
++        "out_proj",
++        "gate_proj",
++        "up_proj",
++        "down_proj",
++        "gate_up_proj",
++    }
++    _fused = {
++        "qkv_proj": ("q_proj", "k_proj", "v_proj"),
++        "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
++        "gate_up_proj": ("gate_proj", "up_proj"),
++    }
++
++    def __init__(self, quantization_config: dict[str, Any]):
++        if (
++            quantization_config.get("quant_method") != "fp8"
++            or quantization_config.get("fmt", "e4m3") != "e4m3"
++            or quantization_config.get("activation_scheme") != "dynamic"
++            or list(quantization_config.get("weight_block_size") or ()) != [128, 128]
++            or quantization_config.get("scale_fmt") not in (None, "float32")
++        ):
++            raise ValueError(
++                "Qwen3.5 AWEX requires dynamic E4M3 FP8 with 128x128 blocks "
++                "and unpacked FP32 scales."
++            )
++        ignored = (
++            quantization_config.get(
++                "ignored_layers", quantization_config.get("modules_to_not_convert", [])
++            )
++            or []
++        )
++        self.ignored = tuple(self.normalize(name) for name in ignored)
++
++    @staticmethod
++    def value(config: Any, key: str, default: Any = None) -> Any:
++        return (
++            config.get(key, default)
++            if isinstance(config, dict)
++            else getattr(config, key, default)
++        )
++
++    @staticmethod
++    def normalize(name: str) -> str:
++        return name.replace("model.language_model.", "model.").replace(
++            ".self_attn.", "."
++        )
++
++    @classmethod
++    def from_config(cls, config: Any) -> Qwen35FP8Policy | None:
++        quant = cls.value(config, "quantization_config")
++        if quant is None:
++            quant = cls.value(
++                cls.value(config, "text_config", {}), "quantization_config"
++            )
++        if not quant or cls.value(quant, "quant_method") != "fp8":
++            return None
++        if not isinstance(quant, dict):
++            if hasattr(quant, "to_dict") and callable(quant.to_dict):
++                quant = quant.to_dict()
++            elif hasattr(quant, "items"):
++                quant = dict(quant.items())
++            else:
++                quant = dict(vars(quant))
++        return cls(quant)
++
++    @classmethod
++    def checkpoint_config(cls, ignored: list[str] | None = None) -> dict[str, Any]:
++        return {
++            "quant_method": "fp8",
++            "fmt": "e4m3",
++            "activation_scheme": "dynamic",
++            "weight_block_size": [128, 128],
++            # Suffixes survive SGLang's HF name mapping and cover fused BA.
++            "modules_to_not_convert": sorted(
++                set(ignored or [])
++                | {
++                    "visual",
++                    "lm_head",
++                    "embed_tokens",
++                    "norm",
++                    "conv1d",
++                    "in_proj_a",
++                    "in_proj_b",
++                    "mtp",
++                }
++            ),
++        }
++
++    def quantizes(self, name: str) -> bool:
++        name = self.normalize(name)
++        if not name.startswith("model.layers.") or not name.endswith(".weight"):
++            return False
++        module = name.removesuffix(".weight")
++        projection = module.rsplit(".", 1)[-1]
++        if projection not in self._projections:
++            return False
++        pieces = self._fused.get(projection, (projection,))
++        enabled = [
++            not any(
++                ignored in module.rsplit(".", 1)[0] + "." + piece
++                for ignored in self.ignored
++            )
++            for piece in pieces
++        ]
++        if any(enabled) != all(enabled):
++            raise ValueError(
++                f"All components of fused FP8 projection {name} must use the same precision"
++            )
++        return all(enabled)
++
++    def quantize(
++        self, name: str, tensor: torch.Tensor
++    ) -> list[tuple[str, torch.Tensor]]:
++        if not self.quantizes(name):
++            return [(name, tensor)]
++        if tensor.ndim != 2 or any(size % self.block_size for size in tensor.shape):
++            raise ValueError(
++                f"FP8 shard {name} must be a 2D matrix aligned to 128x128 blocks, got {tensor.shape}"
++            )
++        if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
++            raise ValueError(
++                f"Expected unquantized weights for {name}, got {tensor.dtype}"
++            )
++        from areal.engine.megatron_utils.fp8.kernels import blockwise_cast_to_fp8_triton
++
++        weight, scale = blockwise_cast_to_fp8_triton(tensor, (128, 128))
++        return [(name, weight), (name + "_scale_inv", scale)]
++
++    @classmethod
++    def validate_parallelism(cls, config: Any, infer_tp: int) -> None:
++        """Check logical fused segments, not just their concatenated size."""
++        text = cls.value(config, "text_config", config)
++        heads = int(cls.value(text, "num_attention_heads"))
++        kv_heads = int(cls.value(text, "num_key_value_heads"))
++        hidden = int(cls.value(text, "hidden_size"))
++        head_dim = int(cls.value(text, "head_dim", hidden // heads))
++        if (
++            infer_tp <= 0
++            or heads % kv_heads
++            or heads % infer_tp
++            or max(kv_heads, infer_tp) % min(kv_heads, infer_tp)
++        ):
++            raise ValueError(
++                "Qwen3.5 attention heads, KV heads and inference TP are incompatible"
++            )
++        components = {
++            "gated query": 2 * heads * head_dim,
++            # SGLang replicates KV heads when inference TP exceeds KV heads.
++            "key/value": max(kv_heads, infer_tp) * head_dim,
++            "GDN query/key": int(cls.value(text, "linear_num_key_heads"))
++            * int(cls.value(text, "linear_key_head_dim")),
++            "GDN value/gate": int(cls.value(text, "linear_num_value_heads"))
++            * int(cls.value(text, "linear_value_head_dim")),
++        }
++        for label, size in components.items():
++            if size % (infer_tp * cls.block_size):
++                raise ValueError(
++                    f"Qwen3.5 FP8 {label} size {size} must be divisible by inference TP ({infer_tp}) * 128"
++                )
++
++    def validate_pipeline_exclusions(self, pp_size: int) -> None:
++        # AWEX discovers metadata using local layer ids before collecting the
++        # PP layer map. Per-layer precision would differ from the payload pass.
++        if pp_size <= 1:
++            return
++        for ignored in self.ignored:
++            match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", ignored)
++            if match and any(
++                ignored
++                in self.normalize(f"model.layers.{match[1]}.{module}.{projection}")
++                for module in ("self_attn", "linear_attn", "mlp")
++                for projection in self._projections
++            ):
++                raise ValueError(
++                    "Qwen3.5 FP8 AWEX with PP>1 requires uniform projection exclusions across layers"
++                )
++
++    @staticmethod
++    def _uses_packed_deepgemm_scale(layer: torch.nn.Module) -> bool:
++        from sglang.srt.layers import deep_gemm_wrapper
++        from sglang.srt.layers.quantization.fp8_utils import (
++            deepgemm_w8a8_block_fp8_linear_with_fallback,
++        )
++
++        method = getattr(layer, "quant_method", None)
++        return (
++            getattr(method, "w8a8_block_fp8_linear", None)
++            is deepgemm_w8a8_block_fp8_linear_with_fallback
++            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++            and getattr(
++                getattr(method, "quant_config", None), "weight_block_size", None
++            )
++            == [128, 128]
++            and getattr(layer, "orig_dtype", None) == torch.bfloat16
++        )
++
++    def validate_runtime(self, model: torch.nn.Module, server_args: Any) -> None:
++        backend = self.value(server_args, "fp8_gemm_runner_backend")
++        if backend not in ("triton", "deep_gemm"):
++            raise ValueError(
++                "Qwen3.5 AWEX FP8 requires an explicit "
++                "sglang.fp8_gemm_runner_backend=triton or deep_gemm."
++            )
++        params = dict(model.named_parameters())
++        for name, tensor in params.items():
++            if tensor.dtype != torch.float8_e4m3fn:
++                continue
++            if tensor.ndim != 2 or any(size % 128 for size in tensor.shape):
++                raise ValueError(
++                    f"FP8 weight {name} must be a 2D matrix aligned to 128x128 blocks"
++                )
++            scale = params.get(name + "_scale_inv")
++            packed = backend == "deep_gemm" and self._uses_packed_deepgemm_scale(
++                model.get_submodule(name.rpartition(".")[0])
++            )
++            expected = (
++                (tensor.shape[0], (tensor.shape[1] // 128 + 3) // 4)
++                if packed
++                else (tensor.shape[0] // 128, tensor.shape[1] // 128)
++            )
++            if (
++                scale is None
++                or scale.dtype != (torch.int32 if packed else torch.float32)
++                or tuple(scale.shape) != expected
++                or bool(getattr(scale, "format_ue8m0", False)) != packed
++                or scale.device != tensor.device
++            ):
++                storage = "packed UE8M0 scales" if packed else "FP32 block grid"
++                raise ValueError(
++                    f"Unsupported FP8 weight/scale storage for {name}; expected {storage}. "
++                    "SGLang must finish processing checkpoint weights before AWEX initialization."
++                )
++
++    @classmethod
++    def validate_metadata(cls, metadata: list[Any]) -> None:
++        """Prove that scale offsets track weight offsets before making a plan."""
++        by_name = {param.name: param for param in metadata}
++        if len(by_name) != len(metadata):
++            raise ValueError("Duplicate parameters in Qwen3.5 FP8 metadata")
++        for name, weight in by_name.items():
++            if weight.dtype != torch.float8_e4m3fn:
++                continue
++            scale = by_name.get(name + "_scale_inv")
++            if scale is None or scale.dtype != torch.float32:
++                raise ValueError(f"Missing FP32 scale metadata for {name}")
++            expected = tuple(dim // 128 for dim in weight.global_shape)
++            if (
++                len(expected) != 2
++                or any(dim % 128 for dim in weight.global_shape)
++                or tuple(scale.global_shape) != expected
++            ):
++                raise ValueError(f"Inconsistent FP8 global scale shape for {name}")
++            scales = {(s.engine_rank, s.global_rank): s for s in scale.shards}
++            for shard in weight.shards:
++                scale_shard = scales.get((shard.engine_rank, shard.global_rank))
++                if (
++                    scale_shard is None
++                    or any(dim % 128 for dim in (*shard.shape, *shard.global_offset))
++                    or tuple(scale_shard.shape)
++                    != tuple(dim // 128 for dim in shard.shape)
++                    or tuple(scale_shard.global_offset)
++                    != tuple(dim // 128 for dim in shard.global_offset)
++                    or scale_shard.sharding_dim != shard.sharding_dim
++                    or scale_shard.sharding_type != shard.sharding_type
++                ):
++                    raise ValueError(
++                        f"Inconsistent FP8 scale sharding for {name} on rank {shard.global_rank}"
++                    )
++
++    @classmethod
++    def register_awex(cls) -> None:
++        """Install model registry entries without patching runtime methods."""
++        from awex.models.qwen3_5 import CONFIG
++        from awex.models.registry import ModelRegistry
++
++        for config in CONFIG:
++            if config["model_name"] not in cls.architectures:
++                continue
++            entry = {
++                **config,
++                "mcore_converter": _Qwen35FP8TrainConverter,
++                "sharding_strategy": _Qwen35FP8Sharding,
++            }
++            existing = ModelRegistry.models.get(config["model_name"])
++            if existing not in (None, config, entry):
++                raise ValueError(
++                    f"A different Qwen3.5 AWEX adapter is already registered: {config['model_name']}"
++                )
++            ModelRegistry.models[config["model_name"]] = entry
++
++
++class Qwen35FP8Receiver:
++    """Receive plain block scales without rebinding DeepGEMM runtime parameters.
++
++    Inference is paused while AWEX writes FP8 weights into their existing buffers.
++    Only packed scales need separate FP32 receive storage. Metadata discovery can
++    run while weights are offloaded, so allocate these small buffers lazily after
++    resume, then keep them alive with the reader's cached tensor views.
++    """
++
++    def __init__(self, model: torch.nn.Module, weight_names: set[str]):
++        self.model = model
++        params = dict(model.named_parameters())
++        self._targets = {
++            name: (weight, params[name + "_scale_inv"])
++            for name, weight in params.items()
++            if name in weight_names
++            and weight.dtype == torch.float8_e4m3fn
++            and params[name + "_scale_inv"].dtype == torch.int32
++        }
++        self._scales: dict[str, torch.Tensor] = {}
++        self._storage = {
++            name: (
++                parameter,
++                parameter.data_ptr(),
++                parameter.shape,
++                parameter.stride(),
++                parameter.dtype,
++                parameter.device,
++            )
++            for name, parameter in params.items()
++            if name in self._targets or name.removesuffix("_scale_inv") in self._targets
++        }
++
++    @property
++    def config(self) -> Any:
++        return self.model.config
++
++    _IGNORED_KV_SCALE_SUFFIXES = (".attn.k_scale", ".attn.v_scale", ".attn.q_scale")
++
++    @classmethod
++    def _is_ignored_kv_scale(cls, name: str, parameter: torch.Tensor) -> bool:
++        # SGLang >= 0.5.20 registers static scalar KV-cache scales on RadixAttention
++        # for FP8 models; Megatron BF16 training never owns or updates them.
++        return (
++            name.endswith(cls._IGNORED_KV_SCALE_SUFFIXES)
++            and parameter.dtype != torch.float8_e4m3fn
++            and parameter.numel() == 1
++        )
++
++    def parameters(self) -> Iterator[torch.nn.Parameter]:
++        # The device-bound reader must inspect real parameters, never meta scales.
++        return self.model.parameters()
++
++    def named_parameters(
++        self, *, metadata_only: bool = False
++    ) -> Iterator[tuple[str, torch.Tensor]]:
++        for name, parameter in self.model.named_parameters():
++            if self._is_ignored_kv_scale(name, parameter):
++                continue
++            target = self._targets.get(name.removesuffix("_scale_inv"))
++            if name.endswith("_scale_inv") and target is not None:
++                weight, _ = target
++                shape = (weight.shape[0] // 128, weight.shape[1] // 128)
++                if metadata_only:
++                    parameter = torch.empty(shape, dtype=torch.float32, device="meta")
++                else:
++                    if name not in self._scales:
++                        self._scales[name] = torch.empty(
++                            shape, dtype=torch.float32, device=weight.device
++                        )
++                    parameter = self._scales[name]
++            yield name, parameter
++
++    def export_parameters(self) -> Iterator[tuple[str, torch.Tensor]]:
++        """Export runtime weights with matching block scales, never stale wire scales."""
++        self.validate_storage()
++        for name, parameter in self.model.named_parameters():
++            if self._is_ignored_kv_scale(name, parameter):
++                continue
++            target = self._targets.get(name.removesuffix("_scale_inv"))
++            if name.endswith("_scale_inv") and target is not None:
++                from sglang.srt.layers.quantization.fp8_utils import (
++                    _unpack_ue8m0_scale_for_triton,
++                )
++
++                parameter = _unpack_ue8m0_scale_for_triton(
++                    parameter, target[0].shape, [128, 128]
++                )
++            yield name, parameter
++
++    def validate_storage(self, model: torch.nn.Module | None = None) -> None:
++        if model is not None and model is not self.model:
++            raise RuntimeError(
++                "SGLang model changed; reinitialize AWEX after replacing the model."
++            )
++        params = dict(self.model.named_parameters())
++        for name, (
++            parameter,
++            pointer,
++            shape,
++            stride,
++            dtype,
++            device,
++        ) in self._storage.items():
++            current = params.get(name)
++            if (
++                current is not parameter
++                or current.data_ptr() != pointer
++                or current.shape != shape
++                or current.stride() != stride
++                or current.dtype != dtype
++                or current.device != device
++            ):
++                raise RuntimeError(
++                    f"DeepGEMM parameter storage changed for {name}; "
++                    "reinitialize AWEX and recapture CUDA graphs after replacing weights."
++                )
++
++    @torch.no_grad()
++    def finish_update(self) -> None:
++        if not self._targets:
++            return
++        from sglang.srt.layers.quantization.fp8_utils import requant_weight_ue8m0
++
++        self.validate_storage()
++        for name, (weight, packed_scale) in self._targets.items():
++            scale = self._scales.get(name + "_scale_inv")
++            if scale is None:
++                raise RuntimeError(f"No received FP32 scale buffer for {name}")
++            # Do not call the *_inplace helper: it rebinds parameter storage and
++            # invalidates both the AWEX views and captured CUDA graph addresses.
++            converted_weight, converted_scale = requant_weight_ue8m0(
++                weight, scale, [128, 128]
++            )
++            for target, converted in (
++                (weight, converted_weight),
++                (packed_scale, converted_scale),
++            ):
++                if (
++                    converted.shape != target.shape
++                    or converted.dtype != target.dtype
++                    or converted.device != target.device
++                ):
++                    raise RuntimeError(
++                        f"DeepGEMM converted storage mismatch for {name}"
++                    )
++            weight.copy_(converted_weight)
++            packed_scale.copy_(converted_scale)
++            del converted_weight, converted_scale, converted
++        # Some Qwen models have no post_load_weights hook. Completion must still
++        # precede the AWEX ready signal and resumption of inference on any stream.
++        torch.cuda.synchronize(weight.device)
++
++
++class _Qwen35FP8TrainConverter:
++    def __init__(
++        self, hf_config: Any, rank_info: Any, infer_conf: dict, tf_config: Any
++    ):
++        from awex.models.qwen3_5 import CONFIG
++
++        native = CONFIG[0]["mcore_converter"]()
++        self._delegate = native(hf_config, rank_info, infer_conf, tf_config=tf_config)
++        self._policy = Qwen35FP8Policy.from_config(infer_conf.get("hf_config", {}))
++        if self._policy is not None:
++            if infer_conf.get("engine_name") != "sglang":
++                raise ValueError("Qwen3.5 AWEX FP8 supports SGLang inference")
++            self._policy.validate_parallelism(
++                hf_config, int(infer_conf["infer_atten_tp_size"])
++            )
++            self._policy.validate_pipeline_exclusions(rank_info.pp_size)
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._delegate, name)
++
++    @torch.no_grad()
++    def convert_param(
++        self, name: str, parameter: torch.Tensor, vp_stage: int | None = None
++    ) -> list[tuple[str, torch.Tensor]]:
++        converted = self._delegate.convert_param(name, parameter, vp_stage=vp_stage)
++        if self._policy is None:
++            return converted
++        return [
++            pair
++            for key, tensor in converted
++            for pair in self._policy.quantize(key, tensor)
++        ]
++
++
++class _Qwen35FP8Sharding:
++    def __init__(self, *args: Any, **kwargs: Any):
++        from awex.models.qwen3_5 import Qwen3_5ShardingStrategy
++
++        self._delegate = Qwen3_5ShardingStrategy(*args, **kwargs)
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._delegate, name)
++
++    def get_sharding_strategy(self, parameter_name: str, **kwargs: Any):
++        # GDN out_proj uses columns for both weights and their block scales.
++        return self._delegate.get_sharding_strategy(
++            parameter_name.removesuffix("_scale_inv"), **kwargs
++        )
+diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
+index 7be6a38ef..d2ddba8d7 100644
+--- a/areal/engine/megatron_engine.py
++++ b/areal/engine/megatron_engine.py
+@@ -2858,29 +2858,7 @@ class MegatronEngine(TrainEngine):
+         if not self.enable_fp8:
+             return
+         fp8_config = self.fp8_config
+-        special_mappings = {"mode": "fp8"}
+-        # Fields that use the same name in both configs (no prefix needed)
+-        same_fields = {
+-            "tp_only_amax_red",
+-            "first_last_layers_bf16",
+-            "num_layers_at_start_in_bf16",
+-            "num_layers_at_end_in_bf16",
+-        }
+-        # All other fields get the `fp8_` prefix
+-        for field in dataclasses.fields(fp8_config):
+-            fp8_field = field.name
+-            if fp8_field in special_mappings:
+-                tf_field = special_mappings[fp8_field]
+-            elif fp8_field in same_fields:
+-                tf_field = fp8_field
+-            else:
+-                tf_field = f"fp8_{fp8_field}"
+-            if hasattr(self.tf_config, tf_field):
+-                setattr(self.tf_config, tf_field, getattr(fp8_config, fp8_field))
+-            else:
+-                self.logger.warning(
+-                    f"Unknown FP8 field in TransformerConfig: {fp8_field}"
+-                )
++        fp8_config.apply_to(self.tf_config)
+         self.logger.info(
+             f"FP8 training enabled: mode={fp8_config.mode}, "
+             f"recipe={fp8_config.recipe}, "
+@@ -2889,12 +2867,34 @@ class MegatronEngine(TrainEngine):
+         # fp8_param_gather is passed from make_mcore_model()
+ 
+     def _validate_fp8_consistency(self):
+-        """Validate that FP8 configuration is consistent.
+-
+-        If either training uses FP8, quantization_config must exist
+-        and quant_method must be "fp8" (weights must be FP8).
+-        """
++        """Validate source storage separately from FP8 compute precision."""
+         train_fp8 = self.enable_fp8
++        if (
++            train_fp8
++            and self.bridge_cls == "megatron-bridge"
++            and self.hf_config.model_type in ("qwen3_5", "qwen3_5_text")
++        ):
++            if (
++                self.dtype != torch.bfloat16
++                or self.fp8_config.param
++                or self.mcore_config.ddp.fp8_param_gather
++            ):
++                raise ValueError(
++                    "Qwen3.5 FP8 with Megatron-Bridge requires BF16 parameter "
++                    "storage: set dtype=bfloat16, fp8_config.param=false and "
++                    "ddp.fp8_param_gather=false."
++                )
++            nested_quant = getattr(
++                getattr(self.hf_config, "text_config", None),
++                "quantization_config",
++                None,
++            )
++            if self.quantization_config or nested_quant:
++                raise ValueError(
++                    "Load a BF16 Qwen3.5 checkpoint for FP8 training; configure the "
++                    "FP8 rollout checkpoint separately in sglang.model_path."
++                )
++            return
+         weights_fp8 = (
+             self.quantization_config is not None
+             and self.quantization_config.get("quant_method", None) == "fp8"
+diff --git a/tmp/harden_fix_patch.WpVZtK/sol/areal/engine/megatron_utils/qwen3_5_fp8.py b/areal/engine/megatron_utils/qwen3_5_fp8.py
+new file mode 100644
+index 000000000..b42778983
+--- /dev/null
++++ b/areal/engine/megatron_utils/qwen3_5_fp8.py
+@@ -0,0 +1,47 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Native mixed-precision policy for Qwen3.5 Dense training."""
++
++import torch
++
++
++class Qwen35FP8Training:
++    """Preserve the sensitive B/A projections fused into MCore's GDN input."""
++
++    @staticmethod
++    def prepare_model(models: list[torch.nn.Module]) -> list[torch.nn.Module]:
++        from megatron.core.extensions.transformer_engine import (
++            TELayerNormColumnParallelLinear,
++        )
++        from megatron.core.quantization.quant_config import (
++            MatchContext,
++            QuantizationConfig,
++        )
++        from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
++
++        # Bridge rebuilds the VLM decoder after GPTModel's recipe initialization.
++        # The pre-wrap hook sees the final modules and uses MCore's native recipe
++        # API before DDP construction, without replacing weights or forwards.
++        for model in models:
++            for name, module in model.named_modules():
++                if not isinstance(module, GatedDeltaNet):
++                    continue
++                if not isinstance(module.in_proj, TELayerNormColumnParallelLinear):
++                    raise ValueError(
++                        "Qwen3.5 FP8 requires a TransformerEngine GDN input projection"
++                    )
++                module.in_proj.finish_init(
++                    QuantizationConfig(
++                        config={
++                            "transformer_engine_config_type": "TEQuantizationParams",
++                            # Empty recipe explicitly overrides FP8 autocast with
++                            # BF16, for both training and log-prob evaluation.
++                            "training_recipe": {},
++                        },
++                        match_input=MatchContext(
++                            module_path=f"{name}.in_proj",
++                            layer_number=module.layer_number,
++                        ),
++                        config_key="qwen35_gdn_bf16",
++                    )
++                )
++        return models
+diff --git a/areal/models/mcore/registry.py b/areal/models/mcore/registry.py
+index 873e5efac..ea0e76e71 100644
+--- a/areal/models/mcore/registry.py
++++ b/areal/models/mcore/registry.py
+@@ -470,6 +470,16 @@ def make_mcore_model(
+                         "use a compatible vision-language model provider"
+                     )
+                 setattr(provider, option, freeze)
++        if mcore_config.fp8_config is not None:
++            mcore_config.fp8_config.apply_to(provider)
++            if getattr(hf_config, "model_type", None) in ("qwen3_5", "qwen3_5_text"):
++                from areal.engine.megatron_utils.qwen3_5_fp8 import Qwen35FP8Training
++
++                provider.register_pre_wrap_hook(Qwen35FP8Training.prepare_model)
++                logger.info(
++                    "Qwen3.5 FP8 training keeps the fused GDN input projection "
++                    "in BF16 to preserve B/A precision."
++                )
+         vpp_size = mcore_config.virtual_pipeline_parallel_size or 0
+ 
+         provider.tensor_model_parallel_size = mpu.get_tensor_model_parallel_world_size()
+diff --git a/tmp/harden_fix_patch.WpVZtK/sol/areal/tools/prepare_qwen35_fp8.py b/areal/tools/prepare_qwen35_fp8.py
+new file mode 100644
+index 000000000..af5f55104
+--- /dev/null
++++ b/areal/tools/prepare_qwen35_fp8.py
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Create a separate Qwen3.5 FP8 rollout checkpoint on a CUDA host.
++
++Usage: python -m areal.tools.prepare_qwen35_fp8 BF16_CHECKPOINT FP8_CHECKPOINT
++The source checkpoint is retained for Megatron training and optimizer recovery.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import shutil
++from pathlib import Path
++
++import torch
++from safetensors import safe_open
++from safetensors.torch import save_file
++
++from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy
++from areal.utils import logging
++
++logger = logging.getLogger("Qwen35FP8Checkpoint")
++
++
++class Qwen35FP8Checkpoint:
++    """Convert one source shard at a time, quantizing one projection at a time."""
++
++    def __init__(self, source: Path, destination: Path):
++        self.source = source
++        self.destination = destination
++        self.policy = Qwen35FP8Policy(Qwen35FP8Policy.checkpoint_config())
++
++    def convert(self) -> None:
++        config = json.loads((self.source / "config.json").read_text())
++        if config.get("model_type") not in (
++            "qwen3_5",
++            "qwen3_5_text",
++        ):
++            raise ValueError("Expected a Qwen3.5 Dense Hugging Face checkpoint")
++        if config.get("quantization_config") or config.get("text_config", {}).get(
++            "quantization_config"
++        ):
++            raise ValueError(
++                "The source checkpoint must contain unquantized BF16 weights"
++            )
++        files = sorted(self.source.glob("*.safetensors"))
++        if not files:
++            raise ValueError(f"No safetensors weights found in {self.source}")
++        if not torch.cuda.is_available():
++            raise RuntimeError("Checkpoint conversion requires a CUDA GPU")
++        self.destination.mkdir(parents=True, exist_ok=False)
++        weight_map = {}
++        total_size = 0
++        ignored = []
++        for source_file in files:
++            output = {}
++            with safe_open(source_file, framework="pt", device="cpu") as shard:
++                for name in shard.keys():
++                    tensor = shard.get_tensor(name)
++                    if self.policy.quantizes(name):
++                        converted = self.policy.quantize(name, tensor.to(device="cuda"))
++                    else:
++                        converted = [(name, tensor)]
++                        if name.endswith(".weight"):
++                            ignored.append(name.removesuffix(".weight"))
++                    for key, value in converted:
++                        if key in weight_map:
++                            raise ValueError(f"Duplicate checkpoint parameter: {key}")
++                        output[key] = value.to(device="cpu").contiguous()
++                        weight_map[key] = source_file.name
++                        total_size += value.numel() * value.element_size()
++                    del converted
++                    del tensor
++            save_file(
++                output, self.destination / source_file.name, metadata={"format": "pt"}
++            )
++            del output
++            logger.info("Converted %s", source_file.name)
++
++        for file in self.source.iterdir():
++            if (
++                file.is_file()
++                and file.suffix in (".json", ".txt", ".model", ".jinja")
++                and file.name not in ("config.json", "model.safetensors.index.json")
++            ):
++                shutil.copy2(file, self.destination / file.name)
++        index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
++        (self.destination / "model.safetensors.index.json").write_text(
++            json.dumps(index, indent=2) + "\n"
++        )
++        config["quantization_config"] = self.policy.checkpoint_config(ignored)
++        # Publish config last: an interrupted conversion is not a loadable model.
++        (self.destination / "config.json").write_text(
++            json.dumps(config, indent=2) + "\n"
++        )
++        logger.info(
++            "FP8 rollout checkpoint written to %s (%d tensors)",
++            self.destination,
++            len(weight_map),
++        )
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source", type=Path)
++    parser.add_argument("destination", type=Path)
++    args = parser.parse_args()
++    Qwen35FP8Checkpoint(args.source, args.destination).convert()
+diff --git a/areal/utils/logging.py b/areal/utils/logging.py
+index d049c3d6a..6ee3ae1c2 100644
+--- a/areal/utils/logging.py
++++ b/areal/utils/logging.py
+@@ -145,6 +145,7 @@ LOGGER_COLORS_EXACT = {
+     # AWEX weight exchange - cyan (compute backend)
+     "AwexMegatronAdapter": "light_cyan",
+     "AwexSGLangAdapter": "light_cyan",
++    "Qwen35FP8Checkpoint": "light_cyan",
+     "AwexFSDPAdapter": "light_cyan",
+     "MegatronResidency": "light_cyan",
+     "MOPDTeacherPhase": "light_cyan",
