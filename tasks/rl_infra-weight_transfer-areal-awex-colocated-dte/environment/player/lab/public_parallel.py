@@ -8,7 +8,7 @@ from awex.meta.train_meta_resolver import _build_pp_stage_layer_id_map
 from areal.api.alloc_mode import ModelAllocation
 from dte.core import DELTA_HEADER_NAME, DeltaHeader
 
-from public_dte import entry
+from publication_client import decode
 
 
 class ParallelExamples(unittest.TestCase):
@@ -33,12 +33,11 @@ class ParallelExamples(unittest.TestCase):
         self.assertEqual((dims.world_size, dims.dp_size, dims.cp_size), (2, 1, 2))
 
     def test_source_expert_ownership(self):
-        validate = entry().validate_delta
         name = "model.layers.2.mlp.experts.0.up_proj.weight"
         other = name.replace("experts.0", "experts.2")
         tensor = torch.ones(3, 5, dtype=torch.bfloat16)
         payload = {DELTA_HEADER_NAME: DeltaHeader(6, 5, 0, 1).to_tensor(), name: tensor}
         with self.assertRaises((ValueError, RuntimeError)):
-            validate(payload, {other: (3, 5)}, base_version=5, version=6)
-        decoded = validate(payload, {name: (3, 5)}, base_version=5, version=6)
+            decode(payload, {other: (3, 5)}, base_version=5, version=6)
+        decoded = decode(payload, {name: (3, 5)}, base_version=5, version=6)
         self.assertTrue(torch.equal(decoded.dense[name], tensor))

@@ -140,16 +140,26 @@ def controls(run, dataset, allocation):
     logs = next((run / "outputs/logs").glob("*/colocated-policy-sync/" + run.name))
     damage_rows(logs, dataset, events, errors)
     config = yaml.safe_load((logs / "config.yaml").read_text())
-    config["rollout"]["agent"]["reasoning_parser"] = ""
-    expect(
-        errors,
-        "parser_drift",
-        "wrong rollout.agent.reasoning_parser",
-        check_gpu.check_config,
-        config,
-        layout,
-        run.name,
-    )
+    for label, key, value in (
+        ("parser_drift", "rollout.agent.reasoning_parser", ""),
+        ("unbounded_proxy", "rollout.agent.engine_max_tokens", None),
+        ("partial_batches", "gconfig.drop_incomplete_group", False),
+    ):
+        mutated = deepcopy(config)
+        parent = mutated
+        *path, field = key.split(".")
+        for segment in path:
+            parent = parent[segment]
+        parent[field] = value
+        expect(
+            errors,
+            label,
+            "wrong " + key,
+            check_gpu.check_config,
+            mutated,
+            layout,
+            run.name,
+        )
     trace = deepcopy(events)
     first = next(r for r in trace if r["event"] == "forward" and r["v"] == 1)
     trace.remove(first)
