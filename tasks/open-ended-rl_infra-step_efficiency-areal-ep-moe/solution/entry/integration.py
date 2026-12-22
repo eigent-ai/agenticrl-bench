@@ -164,6 +164,15 @@ def _scheduler(module):
 
         scheduler.release_memory_occupation = suspend
         scheduler.resume_memory_occupation = restore
+        # SGLang caches bound callbacks before plugin binding. The pinned
+        # AWEX plugin has already replaced those entries with its own
+        # idempotent callbacks. Preserve those wrappers in the call chain.
+        mapping = getattr(getattr(scheduler, "_request_dispatcher", None), "_mapping", {})
+        for request_type, handler in list(mapping.items()):
+            if handler == release:
+                mapping[request_type] = suspend
+            elif handler == resume:
+                mapping[request_type] = restore
         scheduler._reference_weights_ready = lambda: complete([waiting])
         scheduler._reference_bound = True
 

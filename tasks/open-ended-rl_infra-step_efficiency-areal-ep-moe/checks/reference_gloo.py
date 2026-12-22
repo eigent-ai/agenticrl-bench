@@ -1,10 +1,11 @@
-"""CPU adapter test only. Substitute the CUDA runtime behind WeftMoE's real autograd API."""
+"""Exercise the standalone autograd wrapper with a CPU substitute for the CUDA runtime."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,6 +29,7 @@ class CPUWorkspace:
         self.training = training
         self.max_tokens = max_tokens
         self.bound = None
+        self.outputs = weakref.WeakSet()
 
     @contextmanager
     def decode_batch(self, bound):
@@ -57,12 +59,15 @@ class CPUWorkspace:
         with torch.enable_grad():
             a, p, u, v = [t.detach().requires_grad_() for t in (x, prob, w1, w2)]
             y = self.compute(a, ids, p, u, v)
-        return SimpleNamespace(output=y.detach(), graph=y, inputs=(a, p, u, v))
+        tape = SimpleNamespace(output=y.detach(), graph=y, inputs=(a, p, u, v))
+        self.outputs.add(tape.output)
+        return tape
 
     def backward(self, tape, dy):
         return torch.autograd.grad(tape.graph, tape.inputs, dy)
 
     def close(self):
+        assert not self.outputs, "a discarded forward retained its backward tape"
         dist.barrier(group=self.group)
 
 

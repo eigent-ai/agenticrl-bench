@@ -165,10 +165,17 @@ assert got == want
             scheduler = NS(tp_worker=NS(model_runner=runner),
                            release_memory_occupation=lambda req: None,
                            resume_memory_occupation=lambda req: None)
+            unrelated = object()
+            handlers = {"release": scheduler.release_memory_occupation,
+                        "resume": scheduler.resume_memory_occupation, "other": unrelated}
+            scheduler._request_dispatcher = NS(_mapping=handlers)
             plugin._scheduler = scheduler
             plugin._patch_memory_transitions()
-            scheduler.release_memory_occupation(NS(tags=None))
-            scheduler.resume_memory_occupation(NS(tags=["weights"]))
+            self.assertIs(handlers["release"], scheduler.release_memory_occupation)
+            self.assertIs(handlers["resume"], scheduler.resume_memory_occupation)
+            self.assertIs(handlers["other"], unrelated)
+            handlers["release"](NS(tags=None))
+            handlers["resume"](NS(tags=["weights"]))
             scheduler.resume_memory_occupation(NS(tags=["kv_cache"]))
             suspend.assert_called_once_with(runner)
             resume.assert_not_called()

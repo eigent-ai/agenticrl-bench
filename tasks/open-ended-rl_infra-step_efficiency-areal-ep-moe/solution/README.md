@@ -79,7 +79,8 @@ CUDA_VISIBLE_DEVICES='' python checks/harbor_handoff.py --reference
 ```
 
 The Gloo check substitutes a CPU implementation of the CUDA runtime behind
-WeftMoE's autograd boundary. The framework tests use small stand-ins for
+the standalone autograd wrapper. It checks that forward-only calls release
+their tapes before changing shapes. The CPU framework tests use stand-ins for
 Megatron and SGLang. These tests do not establish device correctness. On
 a CPU build host with the required CUDA toolchain, the following optional
 smoke test compiles BF16 forward and backward kernels without launching

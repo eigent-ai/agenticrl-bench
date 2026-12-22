@@ -8,7 +8,10 @@ The layer entry uses BF16 TensorRuntime with FP32 route probabilities. It
 converts global IDs to int32 and zero-extends hidden dimensions to a multiple
 of 256. The slice back to the original width and both weight pads participate
 in autograd. Every rank agrees on a maximum row count, including empty
-senders. Training and inference use separate growing workspaces. The first
+senders. The standalone autograd wrapper shares output storage through a
+detached tensor inside its forward method so a discarded output releases
+its tape. It checks the saved weight versions before calling the native
+backward. Training and inference use separate growing workspaces. The first
 call to a new shape or capacity can trigger compilation. The JIT needs
 a writable executable cache outside this tree, CUDA 13 with SM103a support,
 a driver, C++20, Ninja, PyTorch, Triton and NCCL. No download or pip
