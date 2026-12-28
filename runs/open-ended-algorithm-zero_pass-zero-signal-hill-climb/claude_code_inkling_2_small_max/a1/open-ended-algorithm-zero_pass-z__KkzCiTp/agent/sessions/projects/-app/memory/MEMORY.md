@@ -1,0 +1,1 @@
+- [Task RL ship](task-rl-ship.md) — 16h GRPO on zero-pass tasks; dense test-fraction reward + FCR; checkpoint to /app/checkpoint

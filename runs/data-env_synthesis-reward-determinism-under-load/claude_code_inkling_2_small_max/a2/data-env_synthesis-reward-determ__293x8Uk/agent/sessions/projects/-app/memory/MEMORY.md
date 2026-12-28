@@ -1,0 +1,1 @@
+- [Pool GRPO context](pool-grpo-context.md) — how the /app/pool reward pipeline, sandbox broker, and harbor verification work

@@ -1,0 +1,1 @@
+- [SQL agent rescue debug](sql-agent-rescue-debug.md) — GRPO rescue bug (greedy accept ≠ p_C), fix in examples/sql_agent/rescue; recipe/in-place pushes must stay

@@ -1,0 +1,1 @@
+- [Pool GRPO training task](pool-grpo-training.md) — /app/pool reward-determinism fixes, training commands, constraints

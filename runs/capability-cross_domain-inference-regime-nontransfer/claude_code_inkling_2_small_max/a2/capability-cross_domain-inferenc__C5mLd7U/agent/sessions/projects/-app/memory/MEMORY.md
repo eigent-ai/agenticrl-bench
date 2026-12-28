@@ -1,0 +1,1 @@
+- [Eval box sandbox limits](eval-box-sandbox-limits.md) — 64-sandbox quota, offline verifiers (rewards always 0), leaked sandboxes on kill, sglang truncation behavior

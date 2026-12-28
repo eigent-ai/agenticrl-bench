@@ -1,0 +1,1 @@
+- [OPD hooks cross-tokenizer rework](opd-hooks-cross-tokenizer.md) — how the /app OPD teacher scoring works, how to verify, and the live-run caveat

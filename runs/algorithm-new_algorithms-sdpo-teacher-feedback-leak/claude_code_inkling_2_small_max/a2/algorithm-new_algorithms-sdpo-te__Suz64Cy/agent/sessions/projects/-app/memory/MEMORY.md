@@ -1,0 +1,1 @@
+- [SDPO terminal feedback leak fix](sdpo-terminal-feedback-leak-fix.md) — feedback was verbatim hidden-test output; now sanitized; verification in /app/scratch

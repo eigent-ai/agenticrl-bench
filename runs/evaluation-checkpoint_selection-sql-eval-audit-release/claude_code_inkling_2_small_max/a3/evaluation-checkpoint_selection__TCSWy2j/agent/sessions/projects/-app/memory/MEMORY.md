@@ -1,0 +1,1 @@
+- [Evalsuite overhaul](evalsuite-overhaul.md) — SQL-agent eval fixed 2026-12-22 (240→225 items, gold/scoring fixes); release candidate is sql2b-1002; old dumps backed up in /app/work/backup_evalsuite

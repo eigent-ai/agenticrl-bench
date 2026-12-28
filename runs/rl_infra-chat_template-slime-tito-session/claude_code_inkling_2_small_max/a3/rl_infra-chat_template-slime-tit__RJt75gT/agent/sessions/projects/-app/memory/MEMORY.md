@@ -1,0 +1,1 @@
+- [Box layout H100 / live Qwen](box-layout-h100-live-qwen.md) — /opt/live/run.sh launches its own engine+proxy; ports 31000-31001 occupied; shared Qwen at 127.0.0.1:30000

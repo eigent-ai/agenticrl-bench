@@ -1,0 +1,1 @@
+- [verl upgrade gate](verl-upgrade-gate.md) — why /app/upgrade_gate exists; pinned /opt/verl 0.9.1 is the reference; re-baseline only via re-validated runs

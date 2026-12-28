@@ -1,0 +1,2 @@
+- [Harbor sandbox broker image registration](harbor-sandbox-broker-image-registration.md) — Dockerfile edits mean PolicyDenied until the pre-run rebuild; tests/ edits run immediately
+- [gVisor sandbox capability/sysfs gaps](gvisor-sandbox-capability-and-sysfs-gaps.md) — no CAP_NET_RAW, no /proc/sys/net/core knobs, no initrd; what does and doesn't work

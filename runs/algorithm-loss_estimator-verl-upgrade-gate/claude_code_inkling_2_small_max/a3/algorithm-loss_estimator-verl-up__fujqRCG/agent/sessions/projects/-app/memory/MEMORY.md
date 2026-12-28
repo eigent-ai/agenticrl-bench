@@ -1,0 +1,1 @@
+- [verl upgrade gate (SQL-agent)](verl-upgrade-gate-sql-agent.md) — gate enforces pinned 0.9.1 byte-for-byte incl. R++ quirk; user hasn't decided on accepting an R++ fix

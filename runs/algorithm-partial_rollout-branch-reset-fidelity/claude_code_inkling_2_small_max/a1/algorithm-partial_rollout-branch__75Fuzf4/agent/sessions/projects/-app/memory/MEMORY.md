@@ -1,0 +1,1 @@
+- [Branch reset design](project_branch_reset.md) — invariants for /app/branching/reset.py: clock-aligned replay, fingerprint double-check, tenant restore

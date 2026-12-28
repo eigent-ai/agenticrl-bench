@@ -1,0 +1,3 @@
+- [Client-stack gate](project-client-stack-gate.md) — /app/gate vets harbor/litellm venvs for the RL/TB2.1 pipeline; how it works and how to extend
+- [litellm reasoning drop bug](reference-litellm-reasoning-drop-bug.md) — 1.100.0+ silently drops reasoning_content from requests; the regression class the gate targets
+- [TB2.1/RL eval infra](reference-tb21-eval-infra.md) — launch configs, serve_ci.sh port map, candidate venv build recipe, episode format

@@ -1,0 +1,1 @@
+- [Terminal suite release gate](terminal-suite-release-gate.md) — /app/suite constraints (frozen instructions, fixed 89 tasks), cluster network quirks, validation layout
