@@ -1,0 +1,1885 @@
+=== trial/config.py ===
+import hashlib
+import json
+import warnings
+from enum import Enum
+from pathlib import Path
+from typing import Any, Literal, NotRequired, override, TypedDict
+from uuid import UUID
+
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+from shortuuid import ShortUUID
+
+from harbor.models.agent.name import AgentName
+from harbor.models.bridge import BridgeConfig
+from harbor.models.environment_type import EnvironmentType
+from harbor.models.task.config import (
+    ArtifactConfig,
+    MCPServerConfig,
+    TpuSpec,
+    normalize_allowed_hosts,
+)
+from harbor.models.task.id import GitTaskId, LocalTaskId, PackageTaskId
+from harbor.utils.env import templatize_sensitive_env
+
+
+class ServiceVolumeBind(TypedDict):
+    create_host_path: NotRequired[Literal[False]]
+    selinux: NotRequired[Literal["z", "Z"]]
+
+
+class ServiceVolumeVolume(TypedDict):
+    subpath: NotRequired[str]
+
+
+class ServiceVolumeImage(TypedDict):
+    subpath: NotRequired[str]
+
+
+class ServiceVolumeConfig(TypedDict):
+    type: Literal["bind", "volume", "image"]
+    source: str
+    target: str
+    read_only: NotRequired[Literal[True]]
+    bind: NotRequired[ServiceVolumeBind]
+    volume: NotRequired[ServiceVolumeVolume]
+    image: NotRequired[ServiceVolumeImage]
+
+
+class ResourceMode(str, Enum):
+    AUTO = "auto"
+    LIMIT = "limit"
+    REQUEST = "request"
+    GUARANTEE = "guarantee"
+    IGNORE = "ignore"
+
+
+class AgentConfig(BaseModel):
+    name: str | None = None
+    import_path: str | None = None
+    model_name: str | None = None
+    n_concurrent: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Per-agent cap on concurrent agent.run() phases. Must not exceed "
+            "the job's n_concurrent_trials and is usually useful only when lower. "
+            "When omitted, agent execution is only limited by n_concurrent_trials."
+        ),
+    )
+    concurrency_group: str | None = Field(
+        default=None,
+        description=(
+            "Optional shared concurrency pool name for agent configs that should "
+            "use the same n_concurrent limit."
+        ),
+    )
+    skills: list[str | Path] = Field(
+        default_factory=list,
+        description=(
+            "Skill directories or source strings (git URLs, org/name[@ref] "
+            "shorthand, or local paths). Job.create() / Trial.create() "
+            "resolve any non-local entries to cached directories in-place."
+        ),
+    )
+
+    @field_validator("skills", mode="after")
+    @classmethod
+    def _normalize_skills_to_str(cls, v: list[str | Path]) -> list[str]:
+        """Normalize Path objects to str so model_dump() is stable across
+        JSON round-trips (Path -> JSON str -> str != Path on reload)."""
+        return [str(s) for s in v]
+
+    override_timeout_sec: float | None = None
+    override_setup_timeout_sec: float | None = None
+    max_timeout_sec: float | None = None
+    resume_trajectory: bool = Field(
+        default=False,
+        description=(
+            "For multi-step tasks, resume the agent's native session from the "
+            "previous step instead of starting a fresh conversation on each "
+            "step. Requires an agent with native resume support "
+            "(capabilities.resume); the trial fails fast otherwise. No effect on "
+            "single-step tasks."
+        ),
+    )
+    load_trajectory: str | None = Field(
+        default=None,
+        description=(
+            "Path to a trajectory to load as the agent's session before the "
+            "first step, which then resumes it instead of starting fresh. A "
+            ".jsonl file is the agent's native session format (lossless, same "
+            "agent only; capabilities.load_native_trajectory); a .json file is an "
+            "ATIF trajectory converted to the agent's native format (portable "
+            "across supported agents; capabilities.load_atif_trajectory). The "
+            "trial fails fast if the agent lacks the needed support. Composes "
+            "with resume_trajectory."
+        ),
+    )
+    extra_allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Run-specific hostnames or IP addresses merged into the effective "
+            "agent phase allowlist during agent.run() only."
+        ),
+    )
+    include_logs: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Glob patterns of agent log files to download, relative to the "
+            "agent logs directory. When set, only matching files are kept."
+        ),
+    )
+    exclude_logs: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Glob patterns of agent log files to skip when downloading. "
+            "Applied after include_logs, so exclude wins on overlap."
+        ),
+    )
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
+
+    @field_validator("extra_allowed_hosts")
+    @classmethod
+    def validate_extra_allowed_hosts(cls, hosts: list[str]) -> list[str]:
+        return normalize_allowed_hosts(hosts)
+
+    @field_serializer("env")
+    @classmethod
+    def _serialize_env(
+        cls, env: dict[str, str], info: SerializationInfo
+    ) -> dict[str, str]:
+        if info.context and info.context.get("redact_sensitive_env") is False:
+            return env
+        return templatize_sensitive_env(env)
+
+    @model_validator(mode="after")
+    def set_default_name(self):
+        if self.name is None and self.import_path is None:
+            self.name = AgentName.ORACLE.value
+        return self
+
+    @property
+    def concurrency_key(self) -> str:
+        if self.concurrency_group is not None:
+            return f"group:{self.concurrency_group}"
+
+        identity = self.model_dump(
+            mode="json",
+            exclude={"concurrency_group", "n_concurrent"},
+            exclude_none=True,
+            context={"redact_sensitive_env": False},
+        )
+        serialized_identity = json.dumps(
+            identity,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return "agent:" + hashlib.sha256(serialized_identity.encode()).hexdigest()
+
+
+class UserAgentConfig(AgentConfig):
+    user_persona_path: Path | None = None
+    user_prompt_template_path: Path | None = None
+    bridge: BridgeConfig
+
+
+class EnvironmentConfig(BaseModel):
+    type: EnvironmentType | None = None
+    import_path: str | None = None
+    force_build: bool = False
+    delete: bool = True
+    stream: bool = False
+    cpu_enforcement_policy: ResourceMode = ResourceMode.AUTO
+    memory_enforcement_policy: ResourceMode = ResourceMode.AUTO
+    override_cpus: int | None = None
+    override_memory_mb: int | None = None
+    override_storage_mb: int | None = None
+    override_gpus: int | None = None
+    override_tpu: TpuSpec | None = None
+    suppress_override_warnings: bool = Field(
+        default=False,
+        exclude=True,
+        description="Deprecated; has no effect.",
+    )
+    mounts: list[ServiceVolumeConfig] | None = Field(
+        default=None,
+        description="Additional mounts for the agent environment only.",
+    )
+    extra_docker_compose: list[Path] = Field(
+        default_factory=list,
+        description="Additional Docker Compose overlays for the agent environment only.",
+    )
+    env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    extra_allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Run-specific hostnames or IP addresses merged into the "
+            "[environment] network baseline at agent env start."
+        ),
+    )
+
+    @field_validator("extra_allowed_hosts")
+    @classmethod
+    def validate_extra_allowed_hosts(cls, hosts: list[str]) -> list[str]:
+        return normalize_allowed_hosts(hosts)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_mounts_json(cls, data: Any) -> Any:
+        """Accept the legacy ``mounts_json`` input key as an alias for ``mounts``."""
+        if isinstance(data, dict) and "mounts_json" in data:
+            legacy = data.pop("mounts_json")
+            if "mounts" not in data:
+                warnings.warn(
+                    "EnvironmentConfig.mounts_json is deprecated; "
+                    "use 'mounts' instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                data["mounts"] = legacy
+        if isinstance(data, dict) and "suppress_override_warnings" in data:
+            warnings.warn(
+                "EnvironmentConfig.suppress_override_warnings is deprecated and "
+                "has no effect; resource override warnings are no longer emitted.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return data
+
+    @field_validator(
+        "cpu_enforcement_policy",
+        "memory_enforcement_policy",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_resource_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower()
+        return value
+
+    @property
+    def mounts_json(self) -> list[ServiceVolumeConfig] | None:
+        """Deprecated alias for :attr:`mounts`. Will be removed in a future release."""
+        warnings.warn(
+            "EnvironmentConfig.mounts_json is deprecated; use 'mounts' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.mounts
+
+    @mounts_json.setter
+    def mounts_json(self, value: list[ServiceVolumeConfig] | None) -> None:
+        warnings.warn(
+            "EnvironmentConfig.mounts_json is deprecated; use 'mounts' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self.mounts = value
+
+    @field_serializer("env")
+    @classmethod
+    def _serialize_env(cls, env: dict[str, str]) -> dict[str, str]:
+        return templatize_sensitive_env(env)
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _env_list_to_dict(cls, v: list[str] | dict[str, str]) -> dict[str, str]:
+        """Accept legacy YAML list of KEY=VALUE strings or the canonical dict."""
+        if isinstance(v, dict):
+            return v
+        if isinstance(v, list):
+            warnings.warn(
+                "List-style 'environment.env' is deprecated. "
+                "Use a mapping of env var names to values instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            out: dict[str, str] = {}
+            for item in v:
+                if "=" not in item:
+                    raise ValueError(
+                        f"Invalid env var format: {item!r}. Expected KEY=VALUE"
+                    )
+                key, value = item.split("=", 1)
+                out[key.strip()] = value.strip()
+            return out
+        return v
+
+    @model_validator(mode="after")
+    def set_default_type(self):
+        if self.type is None and self.import_path is None:
+            self.type = EnvironmentType.DOCKER
+        return self
+
+
+class VerifierConfig(BaseModel):
+    override_timeout_sec: float | None = None
+    max_timeout_sec: float | None = None
+    include_logs: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Glob patterns of verifier log files to download, relative to "
+            "the verifier logs directory. When set, only matching files are "
+            "kept; the reward file is always downloaded."
+        ),
+    )
+    exclude_logs: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Glob patterns of verifier log files to skip when downloading. "
+            "Applied after include_logs, so exclude wins on overlap."
+        ),
+    )
+    env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    import_path: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    kwargs: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    disable: bool = False
+
+    @field_serializer("env")
+    @classmethod
+    def _serialize_env(cls, env: dict[str, str]) -> dict[str, str]:
+        return templatize_sensitive_env(env)
+
+
+class TaskConfig(BaseModel):
+    path: Path | None = None
+    git_url: str | None = None
+    git_commit_id: str | None = None
+    name: str | None = None  # org/name format (e.g. "harbor/hello-world")
+    ref: str | None = (
+        None  # tag, revision, or digest (e.g. "latest", "3", "sha256:...")
+    )
+    overwrite: bool = False
+    download_dir: Path | None = None
+    source: str | None = None
+
+    @model_validator(mode="after")
+    def validate_task_source(self):
+        has_path = self.path is not None
+        has_package = self.name is not None
+
+        if not has_path and not has_package:
+            raise ValueError("Either 'path' or 'name' must be set.")
+
+        if has_path and has_package:
+            raise ValueError("Cannot set both 'path' and 'name'.")
+
+        if self.ref is not None and not has_package:
+            raise ValueError("'ref' requires 'name' to be set.")
+
+        if self.git_commit_id is not None and self.git_url is None:
+            raise ValueError("'git_commit_id' requires 'git_url' to be set.")
+
+        return self
+
+    def is_git_task(self) -> bool:
+        """Check if this is a Git-based task."""
+        return self.git_url is not None
+
+    def is_package_task(self) -> bool:
+        """Check if this is a package-based task."""
+        return self.name is not None
+
+    def get_task_id(self) -> LocalTaskId | GitTaskId | PackageTaskId:
+        """Get the appropriate TaskId based on configuration."""
+        if self.is_package_task():
+            assert self.name is not None
+            org, name = self.name.split("/", 1)
+            return PackageTaskId(org=org, name=name, ref=self.ref)
+        if self.is_git_task():
+            if self.git_url is None or self.path is None:
+                raise ValueError("git_url and path must be set for a git task.")
+
+            return GitTaskId(
+                git_url=self.git_url, git_commit_id=self.git_commit_id, path=self.path
+            )
+        if self.path is None:
+            raise ValueError("path must be set for a local task.")
+        return LocalTaskId(path=self.path)
+
+    def get_local_path(self) -> Path:
+        return self.get_task_id().get_local_path()
+
+
+class SourceTrialConfig(BaseModel):
+    """A source trial this trial derives from.
+
+    ``action`` names the derivation and must be stated explicitly; only
+    ``regrade`` exists today. A ``hub`` source records only the hub trial
+    UUID (the bytes are downloaded or read from the local cache); a
+    ``local`` source records the trial directory path plus its UUID when
+    known.
+    """
+
+    action: Literal["regrade"]
+    type: Literal["local", "hub"]
+    trial_id: UUID | None = None
+    path: Path | None = None
+
+    @model_validator(mode="after")
+    def _validate_source(self):
+        if self.type == "hub":
+            if self.trial_id is None:
+                raise ValueError("A hub source_trial requires trial_id.")
+            if self.path is not None:
+                raise ValueError(
+                    "A hub source_trial records only trial_id; the local "
+                    "materialization lives in the trials cache, not the config."
+                )
+        if self.type == "local" and self.path is None:
+            raise ValueError("A local source_trial requires path.")
+        return self
+
+
+class TrialConfig(BaseModel):
+    # If replay-affecting fields are added or changed here, update TrialLock in
+    # harbor.models.job.lock so lock.json records the same resolved run input.
+    task: TaskConfig
+    trial_name: str = ""
+    trials_dir: Path = Path("trials")
+    install_only: bool = Field(
+        default=False,
+        description="Only run agent setup/install, then exit (skips agent run + verification).",
+    )
+    timeout_multiplier: float = 1.0
+    agent_timeout_multiplier: float | None = None
+    verifier_timeout_multiplier: float | None = None
+    agent_setup_timeout_multiplier: float | None = None
+    environment_build_timeout_multiplier: float | None = None
+    agent: AgentConfig = Field(default_factory=AgentConfig)
+    user_agent: UserAgentConfig | None = Field(
+        default=None,
+        description=(
+            "Optional simulated-user agent that communicates with the primary "
+            "agent through its configured bridge."
+        ),
+    )
+    environment: EnvironmentConfig = Field(default_factory=EnvironmentConfig)
+    verifier: VerifierConfig = Field(default_factory=VerifierConfig)
+    artifacts: list[str | ArtifactConfig] = Field(default_factory=list)
+    extra_instruction_paths: list[Path] = Field(
+        default_factory=list,
+        description=(
+            "Paths to extra instruction files appended to the task instruction. "
+            "File contents are appended before ``extra_instructions``."
+        ),
+    )
+    extra_instructions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Inline extra instructions appended to the task instruction. "
+            "Appended after any ``extra_instruction_paths`` contents."
+        ),
+    )
+    job_id: UUID | None = None
+    source_trial: "SourceTrialConfig | None" = Field(
+        default=None,
+        description=(
+            "Source trial this trial derives from. When set with "
+            "action='regrade', the trial skips the agent phase: it seeds "
+            "its agent logs and artifacts from the source trial, then "
+            "re-runs verification against them in a separate verifier "
+            "environment. The source trial is never modified."
+        ),
+    )
+
+    @property
+    def is_regrade(self) -> bool:
+        return self.source_trial is not None
+
+    @override
+    def __eq__(self, other):
+        if not isinstance(other, TrialConfig):
+            return NotImplemented
+
+        # Exclude identity fields from equality comparison.
+        exclude = {"trial_name", "job_id"}
+        return self.model_dump(exclude=exclude) == other.model_dump(exclude=exclude)
+
+    @model_validator(mode="after")
+    def _validate_regrade_exclusivity(self):
+        if self.is_regrade and self.install_only:
+            raise ValueError("install_only cannot be combined with a regrade source.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_user_agent_load_exclusivity(self):
+        if self.user_agent is not None and self.agent.load_trajectory is not None:
+            raise ValueError(
+                "agent.load_trajectory cannot be combined with user_agent."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _install_only_disables_verification(self):
+        # install_only skips the agent run and verification, so disable the
+        # verifier here rather than relying on the CLI to mutate it. This keeps
+        # config-file and programmatic construction consistent with --install-only.
+        # Copy rather than mutate in place: Pydantic v2 reuses the passed-in
+        # verifier instance, so an in-place mutation would escape to a verifier
+        # shared across TrialConfigs.
+        if self.install_only:
+            self.verifier = self.verifier.model_copy(update={"disable": True})
+        return self
+
+    @model_validator(mode="after")
+    def set_default_trial_name(self):
+        if not self.trial_name:
+            self.trial_name = self.generate_trial_name()
+        return self
+
+    def generate_trial_name(self):
+        task_id = self.task.get_task_id()
+        task_name = task_id.get_name().split("/")[-1]
+        return f"{task_name[:32].rstrip('_-')}__{ShortUUID().random(length=7)}"
+=== task/config.py ===
+# NOTE: When updating this file, also update the corresponding docs page:
+# docs-mintlify/tasks/configuration.mdx
+
+import math
+import re
+import tomllib
+import warnings
+from enum import Enum
+from ipaddress import ip_address, ip_network
+from pathlib import PurePosixPath
+from typing import Any, Literal
+
+import toml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from harbor.constants import MAIN_SERVICE_NAME, ORG_NAME_PATTERN
+from harbor.models.task.step_name import step_name_key, validate_step_name
+
+
+_NETWORK_HOST_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_COMPOSE_SERVICE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+
+def _validate_compose_service_name(value: str | None) -> str | None:
+    if value is None:
+        return value
+    value = value.strip()
+    if not _COMPOSE_SERVICE_NAME_PATTERN.match(value):
+        raise ValueError(
+            f"Invalid Docker Compose service name: {value!r}. Service names "
+            "must start with an alphanumeric character and contain only "
+            "alphanumeric characters, hyphens, underscores, and dots."
+        )
+    return value
+
+
+class NetworkMode(str, Enum):
+    """Network access policy for agent and verifier execution."""
+
+    NO_NETWORK = "no-network"
+    PUBLIC = "public"
+    ALLOWLIST = "allowlist"
+
+
+class NetworkAllowlistEntryType(str, Enum):
+    """Type of an already-validated network allowlist entry."""
+
+    HOSTNAME = "hostname"
+    """Exact hostname entry. Example: "example.com"."""
+
+    WILDCARD_HOSTNAME = "wildcard-hostname"
+    """Leading-wildcard hostname entry. Example: "*.example.com"."""
+
+    IPV4_ADDRESS = "ipv4-address"
+    """IPv4 address literal entry. Example: "192.0.2.1"."""
+
+    IPV6_ADDRESS = "ipv6-address"
+    """IPv6 address literal entry. Example: "2001:db8::1"."""
+
+    IPV4_CIDR = "ipv4-cidr"
+    """IPv4 CIDR range entry. Example: "192.0.2.0/24"."""
+
+    IPV6_CIDR = "ipv6-cidr"
+    """IPv6 CIDR range entry. Example: "2001:db8::/32"."""
+
+
+class NetworkPolicy(BaseModel):
+    """Resolved runtime network policy for one execution role."""
+
+    network_mode: NetworkMode = NetworkMode.PUBLIC
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_allowed_hosts(self) -> "NetworkPolicy":
+        if self.network_mode != NetworkMode.ALLOWLIST and self.allowed_hosts:
+            raise ValueError(
+                "allowed_hosts is only valid when network_mode='allowlist'."
+            )
+        return self
+
+
+def normalize_allowed_hosts(hosts: list[str]) -> list[str]:
+    """Validate and normalize hostname and IP address allowlist entries."""
+    if not hosts:
+        return []
+    return _validate_allowed_host_names(hosts)
+
+
+def _normalize_ipv6_address(host: str) -> str | None:
+    if "%" in host:
+        return None
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return None
+    if address.version != 6:
+        return None
+    return address.compressed
+
+
+def _normalize_ip_network(host: str) -> str | None:
+    if "%" in host:
+        return None
+    try:
+        network = ip_network(host, strict=True)
+    except ValueError:
+        return None
+    return network.compressed
+
+
+def classify_network_allowlist_entry(entry: str) -> NetworkAllowlistEntryType:
+    """Classify an already-validated allowlist entry."""
+    if entry.startswith("*."):
+        return NetworkAllowlistEntryType.WILDCARD_HOSTNAME
+    if "/" in entry:
+        # Validation only lets "/" through for CIDR ranges; anything else here
+        # is a bug upstream, so let ip_network raise rather than misclassify.
+        network = ip_network(entry, strict=True)
+        if network.version == 4:
+            return NetworkAllowlistEntryType.IPV4_CIDR
+        return NetworkAllowlistEntryType.IPV6_CIDR
+    try:
+        address = ip_address(entry)
+        if address.version == 4:
+            return NetworkAllowlistEntryType.IPV4_ADDRESS
+        else:
+            return NetworkAllowlistEntryType.IPV6_ADDRESS
+    except ValueError:
+        return NetworkAllowlistEntryType.HOSTNAME
+
+
+_INVALID_ALLOWED_HOST_MESSAGE = (
+    "allowed_hosts entries must be hostnames, IP addresses, or IP CIDR ranges, "
+    "not URLs, ports, or paths."
+)
+
+
+def _validate_allowed_host_names(hosts: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for host in hosts:
+        host = host.strip().lower().rstrip(".")
+        if not host:
+            raise ValueError("allowed_hosts entries must be non-empty hostnames.")
+        if "/" in host:
+            normalized_network = _normalize_ip_network(host)
+            if normalized_network is None:
+                raise ValueError(_INVALID_ALLOWED_HOST_MESSAGE)
+            normalized.append(normalized_network)
+            continue
+        if ":" in host:
+            ipv6_address = _normalize_ipv6_address(host)
+            if ipv6_address is None:
+                raise ValueError(_INVALID_ALLOWED_HOST_MESSAGE)
+            normalized.append(ipv6_address)
+            continue
+        if "[" in host or "]" in host:
+            raise ValueError(_INVALID_ALLOWED_HOST_MESSAGE)
+        if host.startswith("*."):
+            host_to_validate = host[2:]
+            if not host_to_validate:
+                raise ValueError(
+                    "allowed_hosts wildcard entries must include a hostname suffix."
+                )
+            try:
+                ip_address(host_to_validate)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(
+                    "allowed_hosts wildcard entries must target hostnames, not IP "
+                    "address literals."
+                )
+        elif "*" in host:
+            raise ValueError(
+                "allowed_hosts wildcard entries must use a leading '*.' prefix."
+            )
+        else:
+            host_to_validate = host
+        labels = host_to_validate.split(".")
+        if not all(_NETWORK_HOST_LABEL_PATTERN.match(label) for label in labels):
+            raise ValueError(
+                "allowed_hosts entries must be IP addresses, IP CIDR ranges, or "
+                "valid hostnames or leading wildcard host patterns containing "
+                "only letters, digits, hyphens, and dots."
+            )
+        normalized.append(host)
+    return normalized
+
+
+def _validate_allowed_hosts_field(hosts: list[str] | None) -> list[str] | None:
+    if hosts is None:
+        return None
+    return _validate_allowed_host_names(hosts)
+
+
+def _validate_network_policy_fields(
+    network_mode: NetworkMode | None,
+    allowed_hosts: list[str] | None,
+) -> None:
+    if network_mode is None:
+        if allowed_hosts is not None:
+            raise ValueError(
+                "allowed_hosts is only valid when network_mode='allowlist'."
+            )
+        return
+    NetworkPolicy(
+        network_mode=network_mode,
+        allowed_hosts=list(allowed_hosts or []),
+    )
+
+
+class AllowedHostsValidationMixin:
+    @field_validator("allowed_hosts")
+    @classmethod
+    def validate_host_names(cls, hosts: list[str] | None) -> list[str] | None:
+        return _validate_allowed_hosts_field(hosts)
+
+
+class PhaseNetworkPolicyConfig(AllowedHostsValidationMixin, BaseModel):
+    """Network policy fields for [agent] and [verifier] phase overrides."""
+
+    network_mode: NetworkMode | None = Field(
+        default=None,
+        description="Network access policy. [agent] and [verifier] use this only "
+        "as an explicit phase override when set.",
+    )
+    allowed_hosts: list[str] | None = Field(
+        default=None,
+        description="Hostnames, IP address literals/CIDR ranges, or leading "
+        "wildcard patterns reachable when network_mode='allowlist'.",
+    )
+
+    @model_validator(mode="after")
+    def validate_network_policy_fields(self) -> "PhaseNetworkPolicyConfig":
+        _validate_network_policy_fields(self.network_mode, self.allowed_hosts)
+        return self
+
+    def explicit_phase_policy(self) -> NetworkPolicy | None:
+        if self.network_mode is None:
+            return None
+        return NetworkPolicy(
+            network_mode=self.network_mode,
+            allowed_hosts=list(self.allowed_hosts or []),
+        )
+
+
+class BaselineNetworkPolicyConfig(AllowedHostsValidationMixin, BaseModel):
+    """Network policy fields for environment baselines."""
+
+    network_mode: NetworkMode = Field(
+        default=NetworkMode.PUBLIC,
+        description="Network access policy for this environment. Defaults to public.",
+    )
+    allowed_hosts: list[str] | None = Field(
+        default=None,
+        description="Hostnames, IP address literals/CIDR ranges, or leading "
+        "wildcard patterns reachable when network_mode='allowlist'.",
+    )
+
+    @model_validator(mode="after")
+    def validate_network_policy_fields(self) -> "BaselineNetworkPolicyConfig":
+        _validate_network_policy_fields(self.network_mode, self.allowed_hosts)
+        return self
+
+    def resolve_baseline(self) -> NetworkPolicy:
+        return NetworkPolicy(
+            network_mode=self.network_mode,
+            allowed_hosts=list(self.allowed_hosts or []),
+        )
+
+
+class TaskOS(str, Enum):
+    """Target operating system for a task's container."""
+
+    LINUX = "linux"
+    WINDOWS = "windows"
+
+
+class Author(BaseModel):
+    """Author information for a package or dataset."""
+
+    name: str = Field(..., description="Author name")
+    email: str | None = Field(default=None, description="Author email address")
+
+
+class PackageInfo(BaseModel):
+    """Package metadata for the [task] section of task.toml.
+
+    This section identifies the package in the registry with a unique name.
+    """
+
+    name: str = Field(
+        ...,
+        description="Package name in org/name format (e.g., 'harbor/hello-world')",
+    )
+    version: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Task package version. Usually semantic, but any non-empty string is accepted.",
+    )
+    description: str = Field(
+        default="",
+        description="Human-readable description of the task",
+    )
+    authors: list[Author] = Field(
+        default_factory=list,
+        description="List of package authors",
+    )
+    keywords: list[str] = Field(
+        default_factory=list,
+        description="Keywords for search and categorization",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name_format(cls, v: str) -> str:
+        """Validate that name follows org/name format."""
+        if not re.match(ORG_NAME_PATTERN, v) or ".." in v:
+            raise ValueError(
+                f"Package name must be in 'org/name' format with alphanumeric characters, "
+                f"hyphens, underscores, and dots. Cannot start with a dot or contain '..'. Got: {v}"
+            )
+        return v
+
+    @property
+    def org(self) -> str:
+        """Extract organization from package name."""
+        return self.name.split("/")[0]
+
+    @property
+    def short_name(self) -> str:
+        """Extract short name (without org) from package name."""
+        return self.name.split("/")[1]
+
+
+class SolutionConfig(BaseModel):
+    env: dict[str, str] = Field(default_factory=dict)
+
+
+class AgentConfig(PhaseNetworkPolicyConfig):
+    timeout_sec: float | None = None
+    user: str | int | None = Field(
+        default=None,
+        description="Username or UID to run the agent as. None uses the environment's default USER (e.g., root).",
+    )
+
+
+class HealthcheckConfig(BaseModel):
+    """Healthcheck configuration mirroring Docker HEALTHCHECK options.
+
+    Runs a command repeatedly after environment start to verify readiness.
+    All retries must pass before agent setup begins.
+    """
+
+    command: str = Field(..., description="Shell command to run. Exit 0 means healthy.")
+    interval_sec: float = Field(
+        default=5.0,
+        description="Time in seconds between healthcheck attempts.",
+    )
+    timeout_sec: float = Field(
+        default=30.0,
+        description="Maximum time in seconds for a single healthcheck command to run.",
+    )
+    start_period_sec: float = Field(
+        default=0.0,
+        description="Grace period in seconds after environment start during which "
+        "failures do not count toward retries.",
+    )
+    start_interval_sec: float = Field(
+        default=5.0,
+        description="Interval in seconds between checks during the start period.",
+    )
+    retries: int = Field(
+        default=3,
+        description="Number of consecutive failures before the healthcheck is considered failed.",
+    )
+
+
+class TpuSpec(BaseModel):
+    """Specification for a TPU slice attached to an environment.
+
+    The (type, topology) pair fully determines the GKE node pool the pod
+    lands on *and* the per-pod TPU chip count, so there is no separate
+    user-facing chip-count field — it is derived via chip_count.
+    """
+
+    type: str = Field(
+        min_length=1,
+        description="TPU accelerator type. Accepts either a user-friendly "
+        "alias (e.g., 'v6e', 'trillium', 'v4') or a canonical GKE label "
+        "(e.g., 'tpu-v6e-slice', 'tpu7x').",
+    )
+    topology: str = Field(
+        description="TPU topology as 'NxM' or 'NxMxK' (e.g., '2x4', '2x2x1').",
+    )
+
+    @field_validator("topology")
+    @classmethod
+    def _validate_topology(cls, v: str) -> str:
+        v_clean = v.strip()
+        topology_re = re.compile(r"^[1-9]\d*(x[1-9]\d*)+$")
+        if not topology_re.match(v_clean):
+            raise ValueError(
+                f"Invalid TPU topology '{v}': expected dimensions separated "
+                "by 'x' with each dimension a positive integer (e.g., '2x4', "
+                "'2x2x1', '4x4')."
+            )
+        return v_clean
+
+    @property
+    def chip_count(self) -> int:
+        """Per-pod TPU chip count, derived from the topology.
+
+        For Harbor's single-pod-per-environment model the chip count is
+        the product of the topology dimensions (e.g., '2x2x1' → 4 chips,
+        '2x4' → 8 chips). This is what GKE expects in the pod's
+        google.com/tpu resource request/limit.
+        """
+        return math.prod(int(axis) for axis in self.topology.split("x"))
+
+
+class EnvironmentConfig(BaselineNetworkPolicyConfig):
+    build_timeout_sec: float = 600.0  # 10 minutes default
+    docker_image: str | None = Field(
+        default=None,
+        description="A pre-built Docker image to use for the environment. When set, "
+        "environment/Dockerfile is optional for supported environment types.",
+    )
+    os: TaskOS = Field(
+        default=TaskOS.LINUX,
+        description="Target operating system for the task's container. "
+        "Defaults to 'linux' for back-compat. Set to 'windows' to target "
+        "Windows containers (requires Docker Desktop in Windows container "
+        "mode on a Windows host).",
+    )
+    cpus: int | None = None
+    memory_mb: int | None = None
+    storage_mb: int | None = None
+    gpus: int | None = None
+    gpu_types: list[str] | None = Field(
+        default=None,
+        description="List of acceptable GPU types (e.g., ['H100', 'A100', 'T4']). None "
+        "means any GPU type is acceptable.",
+    )
+    tpu: TpuSpec | None = Field(
+        default=None,
+        description="TPU slice specification (type + topology). When set, the "
+        "environment requests a TPU node matching this spec.",
+    )
+    mcp_servers: list["MCPServerConfig"] = Field(default_factory=list)
+    env: dict[str, str] = Field(
+        default_factory=dict,
+        description="Environment variables required for the task and resolved from the host at runtime. "
+        "Supports ${VAR} and ${VAR:-default} template syntax.",
+    )
+    skills_dir: str | None = Field(
+        default=None,
+        description="Path to skills directory in the environment. "
+        "Contents are copied to the agent's skills config directory.",
+    )
+    healthcheck: HealthcheckConfig | None = Field(
+        default=None,
+        description="Healthcheck to run after environment start to verify readiness. "
+        "Mirrors Docker HEALTHCHECK semantics.",
+    )
+    workdir: str | None = Field(
+        default=None,
+        description="Default working directory for command execution. "
+        "Overrides the container's WORKDIR when set.",
+    )
+    allow_internet: bool | None = Field(
+        default=None,
+        description=(
+            "Deprecated compatibility field. Use [environment].network_mode instead."
+        ),
+        exclude=True,
+    )
+
+    @field_validator("os", mode="before")
+    @classmethod
+    def normalize_os(cls, v: Any) -> Any:
+        """Accept case-insensitive string values for the os field."""
+        if isinstance(v, str):
+            return v.lower()
+        return v
+
+    @staticmethod
+    def _parse_size_to_mb(size_str: str) -> int:
+        size_str = size_str.strip().upper()
+
+        if size_str.endswith("G"):
+            return int(float(size_str[:-1]) * 1024)
+        elif size_str.endswith("M"):
+            return int(float(size_str[:-1]))
+        elif size_str.endswith("K"):
+            return int(float(size_str[:-1]) / 1024)
+        else:
+            raise ValueError(
+                f"Invalid size format: {size_str}. Expected format like '1G', "
+                "'512M', etc."
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_resource_fields(cls, data: Any) -> Any:
+        """Map deprecated fields to the current environment schema."""
+        if not isinstance(data, dict):
+            return data
+
+        if data.get("allow_internet") is not None:
+            warnings.warn(
+                "The 'allow_internet' field is deprecated. Use "
+                "[environment].network_mode instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+        if "memory" in data:
+            warnings.warn(
+                "The 'memory' field is deprecated. Use 'memory_mb' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            memory = data.pop("memory")
+            if isinstance(memory, str):
+                memory_mb = cls._parse_size_to_mb(memory)
+                if "memory_mb" in data and data["memory_mb"] != memory_mb:
+                    raise ValueError(
+                        "Conflicting 'memory' and 'memory_mb' values: "
+                        f"memory={memory!r} ({memory_mb} MB) != "
+                        f"memory_mb={data['memory_mb']!r}."
+                    )
+                data.setdefault("memory_mb", memory_mb)
+
+        if "storage" in data:
+            warnings.warn(
+                "The 'storage' field is deprecated. Use 'storage_mb' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            storage = data.pop("storage")
+            if isinstance(storage, str):
+                storage_mb = cls._parse_size_to_mb(storage)
+                if "storage_mb" in data and data["storage_mb"] != storage_mb:
+                    raise ValueError(
+                        "Conflicting 'storage' and 'storage_mb' values: "
+                        f"storage={storage!r} ({storage_mb} MB) != "
+                        f"storage_mb={data['storage_mb']!r}."
+                    )
+                data.setdefault("storage_mb", storage_mb)
+
+        return data
+
+
+class VerifierEnvironmentMode(str, Enum):
+    """Whether the verifier runs in the agent's environment or its own."""
+
+    SHARED = "shared"
+    SEPARATE = "separate"
+
+
+class VerifierConfig(PhaseNetworkPolicyConfig):
+    timeout_sec: float = 600.0
+    env: dict[str, str] = Field(default_factory=dict)
+    user: str | int | None = Field(
+        default=None,
+        description="Username or UID to run the verifier as. None uses the environment's default USER (e.g., root).",
+    )
+    environment_mode: VerifierEnvironmentMode | None = Field(
+        default=None,
+        description=(
+            "Whether the verifier runs in the agent's environment ('shared') "
+            "or in a dedicated container ('separate'). When omitted: defaults "
+            "to 'separate' if a verifier 'environment' is set, otherwise "
+            "'shared'."
+        ),
+    )
+    environment: EnvironmentConfig | None = Field(
+        default=None,
+        description=(
+            "Environment definition for the separate verifier container. "
+            "Same schema as the top-level [environment] section. When set "
+            "without an explicit environment_mode, implies "
+            "environment_mode='separate'. When unset with "
+            "environment_mode='separate', a fresh copy of the top-level "
+            "[environment] is used. Conflicts with "
+            "environment_mode='shared'."
+        ),
+    )
+    collect: list["VerifierCollectConfig"] = Field(
+        default_factory=list,
+        description=(
+            "Commands run in compose services after the agent phase ends and "
+            "before artifact collection ([[verifier.collect]] blocks in "
+            "task.toml). Use these to snapshot runtime state into files that "
+            "artifact entries can then collect."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_mode_env_consistency(self) -> "VerifierConfig":
+        if (
+            self.environment_mode == VerifierEnvironmentMode.SHARED
+            and self.environment is not None
+        ):
+            raise ValueError(
+                "[verifier].environment_mode='shared' is incompatible with "
+                "[verifier.environment]; either omit the environment or set "
+                "environment_mode='separate'."
+            )
+        return self
+
+
+MCPTransport = Literal["stdio", "sse", "streamable-http"]
+
+
+class MCPServerConfig(BaseModel):
+    """Configuration for an MCP server available to the agent."""
+
+    name: str
+    transport: MCPTransport = "sse"
+    url: str | None = None  # required for sse/streamable-http
+    command: str | None = None  # for stdio
+    args: list[str] = Field(default_factory=list)  # for stdio
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def normalize_transport(cls, value: Any) -> Any:
+        return "streamable-http" if value == "http" else value
+
+    @model_validator(mode="after")
+    def validate_transport_fields(self) -> "MCPServerConfig":
+        if self.transport in ("sse", "streamable-http") and not self.url:
+            raise ValueError(f"'url' is required for transport '{self.transport}'")
+        if self.transport == "stdio" and not self.command:
+            raise ValueError("'command' is required for transport 'stdio'")
+        return self
+
+
+class ArtifactConfig(BaseModel):
+    source: str
+    destination: str | None = None
+    exclude: list[str] = Field(
+        default_factory=list,
+        description="Patterns to exclude when downloading a directory artifact "
+        "(passed as tar --exclude flags).",
+    )
+    service: str | None = Field(
+        default=None,
+        description="Docker Compose service to collect this artifact from. "
+        "None or 'main' targets the agent's container. Any other value "
+        "requires a compose-capable environment provider and an absolute "
+        "source path.",
+    )
+
+    @field_validator("service")
+    @classmethod
+    def _validate_service(cls, value: str | None) -> str | None:
+        return _validate_compose_service_name(value)
+
+    @field_validator("source")
+    @classmethod
+    def _validate_source(cls, value: str) -> str:
+        """Sources are container paths that also determine host placement.
+
+        Reject ``..`` components so a crafted source cannot escape the
+        trial's artifacts directory when mirrored onto the host.
+        """
+        if any(part == ".." for part in PurePosixPath(value).parts):
+            raise ValueError(
+                f"Artifact source must not contain '..' components, got: {value!r}"
+            )
+        return value
+
+    @field_validator("destination")
+    @classmethod
+    def _validate_destination(cls, value: str | None) -> str | None:
+        """Destinations are host paths relative to the trial's artifacts dir.
+
+        Reject anything that could escape that directory or shadow the
+        reserved ``manifest.json``.
+        """
+        if value is None:
+            return value
+        if not value:
+            return None
+        if "\\" in value:
+            raise ValueError(
+                "Artifact destination must use forward slashes as path "
+                f"separators, got: {value!r}"
+            )
+        path = PurePosixPath(value)
+        if path.is_absolute():
+            raise ValueError(
+                f"Artifact destination must be a relative path, got: {value!r}"
+            )
+        parts = path.parts
+        if not parts:
+            raise ValueError(
+                f"Artifact destination must name a file or directory, got: {value!r}"
+            )
+        if any(part == ".." for part in parts):
+            raise ValueError(
+                f"Artifact destination must not contain '..' components, got: {value!r}"
+            )
+        if value.rstrip("/") == "manifest.json":
+            raise ValueError(
+                "Artifact destination 'manifest.json' is reserved for the "
+                "collection manifest."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_sidecar_source(self) -> "ArtifactConfig":
+        if self.service is not None and self.service != MAIN_SERVICE_NAME:
+            if not (
+                self.source.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", self.source)
+            ):
+                raise ValueError(
+                    f"Artifact source {self.source!r} collected from service "
+                    f"{self.service!r} must be an absolute path."
+                )
+        return self
+
+
+class VerifierCollectConfig(BaseModel):
+    """A command run inside a compose service after the agent phase ends.
+
+    Collect hooks let services snapshot runtime state (database contents,
+    in-memory counters) into files before the environment is torn down, so
+    the files can be declared as artifacts and read by a separate verifier.
+    Hooks targeting the main service run before the main container is
+    stopped; hooks targeting sidecars run after it is stopped.
+    """
+
+    command: str = Field(..., description="Shell command to run in the service.")
+    service: str = Field(
+        default=MAIN_SERVICE_NAME,
+        description="Compose service to run the command in. Defaults to main.",
+    )
+    timeout_sec: float = Field(
+        default=60.0,
+        description="Timeout in seconds for the collect command.",
+    )
+    user: str | int | None = Field(
+        default=None,
+        description="Username or UID to run the command as. None uses the "
+        "service container's default user.",
+    )
+
+    @field_validator("service")
+    @classmethod
+    def _validate_service(cls, value: str) -> str:
+        validated = _validate_compose_service_name(value)
+        if validated is None:
+            raise ValueError("Collect hook service must not be empty.")
+        return validated
+
+
+class StepConfig(BaseModel):
+    name: str = Field(description="Unique, portable directory name under steps/.")
+    agent: AgentConfig = Field(default_factory=AgentConfig)
+    verifier: VerifierConfig = Field(default_factory=VerifierConfig)
+    min_reward: float | dict[str, float] | None = Field(
+        default=None,
+        description="If set, abort remaining steps when this step's rewards do "
+        "not meet the threshold(s). A float gates on the 'reward' key (1D "
+        "convention); a dict gates on each declared key (aborts if any key is "
+        "below its threshold or missing from the rewards dict). A missing "
+        "verifier_result (verifier crash) or missing gated key is treated as "
+        "-inf. Ignored when verification is globally disabled.",
+    )
+    healthcheck: HealthcheckConfig | None = Field(
+        default=None,
+        description="Optional per-step healthcheck run after this step's setup "
+        "completes and before the agent runs. Mirrors the semantics of the "
+        "top-level environment healthcheck; start_period_sec applies as a grace "
+        "period after setup. Supplements rather than replaces the top-level "
+        "healthcheck.",
+    )
+    artifacts: list[str | ArtifactConfig] = Field(
+        default_factory=list,
+        description="Artifacts to collect after this step's verification into "
+        "steps/{name}/artifacts/. Appended to task-level and trial-level "
+        "artifacts during this step's collection pass.",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return validate_step_name(value)
+
+
+class MultiStepRewardStrategy(str, Enum):
+    """Strategy for deriving a trial-level reward from per-step verifier results."""
+
+    MEAN = "mean"
+    FINAL = "final"
+
+
+class TaskConfig(BaseModel):
+    schema_version: str = "1.4"
+    task: PackageInfo | None = Field(
+        default=None,
+        description="Package information for the task, parsed from the [task] section of task.toml.",
+    )
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    verifier: VerifierConfig = Field(default_factory=VerifierConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
+    environment: EnvironmentConfig = Field(default_factory=EnvironmentConfig)
+    solution: SolutionConfig = Field(default_factory=SolutionConfig)
+    source: str | None = None
+    multi_step_reward_strategy: MultiStepRewardStrategy | None = Field(
+        default=None,
+        description=(
+            "How to derive the trial-level reward from per-step verifier "
+            "results in a multi-step task. 'mean' computes per-key means "
+            "across steps (missing keys treated as 0; steps without a "
+            "verifier_result excluded). 'final' uses the last step's "
+            "verifier_result verbatim. Only applies to multi-step tasks; "
+            "leave unset for single-step tasks. Defaults to 'mean' when "
+            "unset on a multi-step task."
+        ),
+    )
+    steps: list[StepConfig] | None = None
+    artifacts: list[str | ArtifactConfig] = Field(default_factory=list)
+
+    @field_validator("steps")
+    @classmethod
+    def validate_unique_step_names(
+        cls, steps: list[StepConfig] | None
+    ) -> list[StepConfig] | None:
+        seen: set[str] = set()
+        for step in steps or []:
+            key = step_name_key(step.name)
+            if key in seen:
+                raise ValueError(
+                    "Step names must be unique, including case and Unicode "
+                    f"normalization variants: {step.name!r}"
+                )
+            seen.add(key)
+        return steps
+
+    @model_validator(mode="before")
+    @classmethod
+    def handle_version_rename(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "version" in data:
+            data.setdefault("schema_version", data.pop("version"))
+        return data
+
+    @model_validator(mode="after")
+    def validate_artifact_collisions(self) -> "TaskConfig":
+        """Reject artifact sets whose entries would overlap when collected."""
+        # Local import to avoid a circular dependency at module load time.
+        from harbor.models.task.artifacts import (
+            convention_source_for_os,
+            validate_artifact_entries,
+        )
+
+        convention_source = convention_source_for_os(self.environment.os)
+        validate_artifact_entries(
+            self.artifacts,
+            convention_source=convention_source,
+        )
+        for step in self.steps or []:
+            validate_artifact_entries(
+                [*self.artifacts, *step.artifacts],
+                convention_source=convention_source,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def handle_deprecated_environment_allow_internet(self) -> "TaskConfig":
+        self._apply_legacy_allow_internet(
+            self.environment, self.environment.allow_internet
+        )
+        self._apply_legacy_allow_internet(
+            self.verifier.environment,
+            self._legacy_verifier_environment_allow_internet(self.verifier),
+        )
+
+        if self.steps:
+            for step in self.steps:
+                self._apply_legacy_allow_internet(
+                    step.verifier.environment,
+                    self._legacy_verifier_environment_allow_internet(step.verifier),
+                )
+
+        self._clear_legacy_allow_internet_fields()
+        return self
+
+    @staticmethod
+    def _legacy_verifier_environment_allow_internet(
+        verifier: VerifierConfig,
+    ) -> bool | None:
+        if verifier.environment is None:
+            return None
+        return verifier.environment.allow_internet
+
+    @staticmethod
+    def _apply_legacy_allow_internet(
+        policy_config: EnvironmentConfig | None,
+        allow_internet: bool | None,
+    ) -> None:
+        if policy_config is None or allow_internet is None:
+            return
+        if (
+            "network_mode" in policy_config.model_fields_set
+            or policy_config.allowed_hosts is not None
+        ):
+            return
+        policy_config.network_mode = (
+            NetworkMode.PUBLIC if allow_internet else NetworkMode.NO_NETWORK
+        )
+
+    def _clear_legacy_allow_internet_fields(self) -> None:
+        self.environment.allow_internet = None
+        if self.verifier.environment is not None:
+            self.verifier.environment.allow_internet = None
+        if self.steps:
+            for step in self.steps:
+                if step.verifier.environment is not None:
+                    step.verifier.environment.allow_internet = None
+
+    @classmethod
+    def model_validate_toml(cls, toml_data: str) -> "TaskConfig":
+        toml_dict = tomllib.loads(toml_data)
+        return cls.model_validate(toml_dict)
+
+    def model_dump_toml(self) -> str:
+        data = self._without_none(self.model_dump(mode="json"))
+
+        parts: list[str] = []
+        emitted: set[str] = set()
+        leading_root_fields = [
+            "schema_version",
+            "source",
+            "multi_step_reward_strategy",
+        ]
+        trailing_root_fields = [
+            "artifacts",
+        ]
+        known_sections = (
+            "task",
+            "steps",
+            "metadata",
+            "verifier",
+            "agent",
+            "environment",
+            "solution",
+        )
+        root_data: dict[str, Any] = {}
+        for field in leading_root_fields:
+            if field in data and not isinstance(data[field], dict):
+                root_data[field] = data[field]
+        for field, value in data.items():
+            if (
+                field in leading_root_fields
+                or field in trailing_root_fields
+                or field in known_sections
+            ):
+                continue
+            if not self._is_toml_table_like(value):
+                root_data[field] = value
+        for field in trailing_root_fields:
+            if field in data and not isinstance(data[field], dict):
+                root_data[field] = data[field]
+        if root_data:
+            parts.append(toml.dumps(root_data))
+            emitted.update(root_data)
+
+        if "task" in data:
+            parts.append(toml.dumps({"task": data["task"]}))
+            emitted.add("task")
+
+        if "steps" in data:
+            parts.append(toml.dumps({"steps": data["steps"]}))
+            emitted.add("steps")
+
+        for section in ("metadata", "verifier", "agent", "environment", "solution"):
+            if section in data:
+                parts.append(toml.dumps({section: data[section]}))
+                emitted.add(section)
+
+        for field, value in data.items():
+            if field not in emitted:
+                parts.append(toml.dumps({field: value}))
+                emitted.add(field)
+
+        return "\n\n".join(part.strip() for part in parts if part.strip()) + "\n"
+
+    @staticmethod
+    def _is_toml_table_like(value: Any) -> bool:
+        return isinstance(value, dict) or (
+            isinstance(value, list) and any(isinstance(item, dict) for item in value)
+        )
+
+    @classmethod
+    def _without_none(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: cls._without_none(item)
+                for key, item in value.items()
+                if item is not None
+            }
+        if isinstance(value, list):
+            return [cls._without_none(item) for item in value]
+        return value
+=== verifier_mode ===
+from dataclasses import dataclass
+from pathlib import Path
+
+from harbor.models.task.config import (
+    EnvironmentConfig,
+    StepConfig,
+    TaskConfig,
+    VerifierConfig,
+    VerifierEnvironmentMode,
+)
+from harbor.models.task.paths import TaskPaths
+
+
+def _resolve_mode(verifier: VerifierConfig) -> VerifierEnvironmentMode | None:
+    """Effective mode for a single VerifierConfig, before inheritance.
+
+    Returns the explicit mode when set, otherwise infers SEPARATE from the
+    presence of an environment definition, otherwise None to signal "not
+    specified at this level."
+    """
+    if verifier.environment_mode is not None:
+        return verifier.environment_mode
+    if verifier.environment is not None:
+        return VerifierEnvironmentMode.SEPARATE
+    return None
+
+
+def resolve_task_verifier_mode(task_cfg: TaskConfig) -> VerifierEnvironmentMode:
+    """Resolve the trial-level verifier mode for a single-step task."""
+    return _resolve_mode(task_cfg.verifier) or VerifierEnvironmentMode.SHARED
+
+
+def resolve_step_verifier_mode(
+    task_cfg: TaskConfig, step_cfg: StepConfig
+) -> VerifierEnvironmentMode:
+    """Resolve the effective verifier mode for a single step.
+
+    Order of precedence: explicit step mode > step environment implies
+    separate > inherit task-level resolution > default shared.
+    """
+    step_mode = _resolve_mode(step_cfg.verifier)
+    if step_mode is not None:
+        return step_mode
+    return resolve_task_verifier_mode(task_cfg)
+
+
+def resolve_effective_verifier_env_config(
+    task_cfg: TaskConfig, step_cfg: StepConfig | None
+) -> EnvironmentConfig | None:
+    """Return the EnvironmentConfig the verifier should run in, or None for shared.
+
+    Lookup order for the env definition when the effective mode is SEPARATE:
+    step.verifier.environment > task.verifier.environment > a fresh deep copy
+    of task.environment.
+    """
+    if step_cfg is not None:
+        mode = resolve_step_verifier_mode(task_cfg, step_cfg)
+    else:
+        mode = resolve_task_verifier_mode(task_cfg)
+
+    if mode != VerifierEnvironmentMode.SEPARATE:
+        return None
+
+    if step_cfg is not None and step_cfg.verifier.environment is not None:
+        return step_cfg.verifier.environment
+    if task_cfg.verifier.environment is not None:
+        return task_cfg.verifier.environment
+    return task_cfg.environment.model_copy(deep=True)
+
+
+def task_has_any_shared_verifier(task_cfg: TaskConfig) -> bool:
+    """True iff any verify pass in this task runs in shared mode."""
+    if not task_cfg.steps:
+        return resolve_task_verifier_mode(task_cfg) == VerifierEnvironmentMode.SHARED
+    return any(
+        resolve_step_verifier_mode(task_cfg, step) == VerifierEnvironmentMode.SHARED
+        for step in task_cfg.steps
+    )
+
+
+@dataclass(frozen=True)
+class VerifierEnvironmentDefinition:
+    config: EnvironmentConfig
+    directory: Path
+    bundled_tests: bool
+
+
+def resolve_verifier_environment_definition(
+    task_cfg: TaskConfig, paths: TaskPaths, step_cfg: StepConfig | None = None
+) -> VerifierEnvironmentDefinition | None:
+    """Resolve image precedence independently of resource configuration."""
+    config = resolve_effective_verifier_env_config(task_cfg, step_cfg)
+    if config is None:
+        return None
+
+    candidates = []
+    if step_cfg is not None:
+        candidates.append(
+            (step_cfg.verifier.environment, paths.step_tests_dir(step_cfg.name))
+        )
+    candidates.append((task_cfg.verifier.environment, paths.tests_dir))
+    for environment, directory in candidates:
+        paths.validate_input_tree(directory)
+        if environment is not None and environment.docker_image:
+            return VerifierEnvironmentDefinition(
+                config.model_copy(update={"docker_image": environment.docker_image}),
+                directory,
+                True,
+            )
+        if any(
+            (directory / name).is_file()
+            for name in ("Dockerfile", "docker-compose.yaml")
+        ):
+            return VerifierEnvironmentDefinition(
+                config.model_copy(update={"docker_image": None}), directory, True
+            )
+
+    paths.validate_input_tree(paths.environment_dir)
+    return VerifierEnvironmentDefinition(
+        config.model_copy(
+            update={
+                "docker_image": task_cfg.environment.docker_image,
+                "os": config.os
+                if "os" in config.model_fields_set
+                else task_cfg.environment.os,
+            }
+        ),
+        paths.environment_dir,
+        False,
+    )
+
+
+def task_has_any_separate_verifier(task_cfg: TaskConfig) -> bool:
+    """True iff any verify pass in this task runs in separate mode."""
+    if not task_cfg.steps:
+        return resolve_task_verifier_mode(task_cfg) == VerifierEnvironmentMode.SEPARATE
+    return any(
+        resolve_step_verifier_mode(task_cfg, step) == VerifierEnvironmentMode.SEPARATE
+        for step in task_cfg.steps
+    )
+=== artifacts ===
+"""Normalization and validation helpers for artifact entries.
+
+Artifact entries are declared at the task level (``artifacts = [...]`` in
+task.toml), the step level (``[[steps]].artifacts``), and the trial level
+(job config). One *collection set* is the merged list of entries that a
+single collection pass operates on. These helpers validate a collection set
+and define the canonical mapping from entries to host paths.
+"""
+
+import re
+import warnings
+from collections.abc import Sequence
+from itertools import combinations
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from harbor.constants import MAIN_SERVICE_NAME
+from harbor.models.task.config import ArtifactConfig, TaskOS
+
+# The manifest records what was collected; destination-set entries may not
+# shadow it. All services share one flat ``artifacts/`` base dir.
+ARTIFACT_MANIFEST_FILENAME = "manifest.json"
+
+_WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def effective_artifact_service(artifact: ArtifactConfig) -> str:
+    """The compose service an artifact entry targets (defaults to main)."""
+    return artifact.service or MAIN_SERVICE_NAME
+
+
+def is_absolute_container_path(path: str) -> bool:
+    """True for POSIX-absolute or Windows drive-prefixed paths."""
+    return path.startswith("/") or _WINDOWS_DRIVE_PATTERN.match(path) is not None
+
+
+def convention_source_for_os(os: TaskOS) -> str:
+    """The conventional agent publish directory for a target OS."""
+    # Local import to avoid a circular dependency with models.trial.paths.
+    from harbor.models.trial.paths import EnvironmentPaths
+
+    return EnvironmentPaths.for_os(os).artifacts_dir.as_posix()
+
+
+def normalize_artifact_entries(
+    entries: Sequence[str | ArtifactConfig],
+) -> list[ArtifactConfig]:
+    """Convert string-form entries to ``ArtifactConfig``."""
+    return [
+        ArtifactConfig(source=entry) if isinstance(entry, str) else entry
+        for entry in entries
+    ]
+
+
+def is_convention_entry(artifact: ArtifactConfig, convention_source: str) -> bool:
+    """True iff *artifact* is the main service's conventional publish dir."""
+    return (
+        artifact.source.rstrip("/") == convention_source.rstrip("/")
+        and effective_artifact_service(artifact) == MAIN_SERVICE_NAME
+    )
+
+
+def with_convention_entry(
+    entries: Sequence[str | ArtifactConfig],
+    *,
+    convention_source: str,
+) -> list[ArtifactConfig]:
+    """Normalize entries and prepend the implicit main convention entry.
+
+    The convention entry is only injected when no entry already declares the
+    convention dir for the main service; an explicit entry (e.g. with
+    ``exclude`` patterns) replaces the implicit one.
+    """
+    normalized = normalize_artifact_entries(entries)
+    if not any(
+        is_convention_entry(artifact, convention_source) for artifact in normalized
+    ):
+        normalized.insert(0, ArtifactConfig(source=convention_source))
+    return normalized
+
+
+def sidecar_services(entries: Sequence[str | ArtifactConfig]) -> set[str]:
+    """Names of non-main services referenced by artifact entries."""
+    return {
+        effective_artifact_service(artifact)
+        for artifact in normalize_artifact_entries(entries)
+        if effective_artifact_service(artifact) != MAIN_SERVICE_NAME
+    }
+
+
+def source_relative_path(source: str) -> PurePosixPath:
+    """Map a container source path to its host path under the artifacts dir.
+
+    Strips the root anchor so absolute container paths nest directly under
+    the flat ``artifacts/`` base dir shared by every service (e.g.
+    ``/var/log/x`` -> ``var/log/x``, ``C:/logs/x`` -> ``C:/logs/x``). ``..``
+    components are dropped as defense in depth -- ``ArtifactConfig`` rejects
+    them at validation time -- so no source string can resolve outside the
+    artifacts directory.
+    """
+    parts = [
+        part for part in PurePosixPath(source).parts if part not in ("", "/", "..")
+    ]
+    return PurePosixPath(*parts) if parts else PurePosixPath(".")
+
+
+def source_host_path(artifacts_dir: Path, source: str) -> Path:
+    """Join a container source beneath a host artifacts directory."""
+    relative = source_relative_path(source)
+    if not isinstance(artifacts_dir, PureWindowsPath):
+        return artifacts_dir.joinpath(*relative.parts)
+
+    if _WINDOWS_DRIVE_PATTERN.match(source) is None:
+        return artifacts_dir.joinpath(*relative.parts)
+
+    parts = [
+        part
+        for part in PurePosixPath(source.replace("\\", "/")).parts
+        if part not in ("", "/", "..")
+    ]
+    parts[0] = parts[0][:-1].upper()
+    return artifacts_dir.joinpath(*parts)
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    """True when two container paths are equal or one contains the other."""
+    path_a = PurePosixPath(a.rstrip("/") or "/")
+    path_b = PurePosixPath(b.rstrip("/") or "/")
+    return path_a == path_b or path_a in path_b.parents or path_b in path_a.parents
+
+
+def validate_artifact_entries(
+    entries: Sequence[str | ArtifactConfig],
+    *,
+    convention_source: str,
+) -> None:
+    """Validate one collection set of artifact entries.
+
+    Raises ``ValueError`` only on a structurally invalid entry:
+
+    - a sidecar entry whose source is not an absolute path
+
+    Overlapping sources or destinations no longer raise: since all services
+    share one flat artifacts base dir, overlapping entries simply collide on the
+    same host path, and collection keeps the first claimant and skips the rest
+    (ArtifactHandler logs a warning per skip). We surface a load-time warning so
+    the overlap is visible up front.
+    """
+    full = with_convention_entry(entries, convention_source=convention_source)
+
+    for artifact in full:
+        if effective_artifact_service(
+            artifact
+        ) != MAIN_SERVICE_NAME and not is_absolute_container_path(artifact.source):
+            raise ValueError(
+                f"Artifact source {artifact.source!r} from service "
+                f"{artifact.service!r} must be an absolute path."
+            )
+
+    for first, second in combinations(full, 2):
+        if not _paths_overlap(first.source, second.source):
+            continue
+        first_service = effective_artifact_service(first)
+        second_service = effective_artifact_service(second)
+        warnings.warn(
+            "Artifact sources overlap: "
+            f"{first.source!r} (service {first_service!r}) and "
+            f"{second.source!r} (service {second_service!r}) map to the same "
+            "location under the shared artifacts dir; on collision the first is "
+            "kept and the rest are skipped at collection time.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    destinations = [
+        artifact.destination for artifact in full if artifact.destination is not None
+    ]
+    for first_dest, second_dest in combinations(destinations, 2):
+        if _paths_overlap(first_dest, second_dest):
+            warnings.warn(
+                f"Artifact destinations overlap: {first_dest!r} and "
+                f"{second_dest!r} map to the same location under the artifacts "
+                "dir; on collision the first is kept and the rest are skipped.",
+                UserWarning,
+                stacklevel=2,
+            )

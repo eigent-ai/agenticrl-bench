@@ -1,0 +1,441 @@
+from argparse import Namespace
+from collections.abc import Iterator, Sequence
+
+import torch
+
+from miles.backends.training_utils.data.context_parallel import (
+    allgather_cp_redistribute,
+    get_logits_and_tokens_offset_with_cp,
+)
+from miles.backends.training_utils.data.sampling_mask import build_local_sampling_mask
+from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
+from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.sampling_mask import RolloutSamplingMask
+
+
+def _iter_response_chunks(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    max_seq_lens: list[int] | None = None,
+    include_response_indices: bool,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
+    """Yield response logits, tokens, and original response indices per sample.
+
+    After squeezing batch dimension and applying temperature scaling, this
+    function extracts the logits and tokens corresponding to response segments
+    for each sample. When context parallelism is disabled, it slices directly
+    from the concatenated sequence. With context parallelism enabled, it
+    handles split sequences across ranks.
+
+    Args:
+        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, 1]`
+            (value). Must be float32.
+        args: Configuration containing `rollout_temperature` for scaling.
+        unconcat_tokens: List of token tensors (prompt+response) per sample.
+        total_lengths: Total sequence lengths (prompt+response) per sample.
+        response_lengths: Response segment lengths per sample.
+
+    Yields:
+        Tuple of `(logits_chunk, tokens_chunk, response_indices)`, where
+        `logits_chunk` is shape `[R, V]` (policy) or `[R, 1]` (value), and
+        `tokens_chunk` is shape `[R]` (1D int64). `response_indices` maps every
+        local row back to the full response. The mapping is empty when
+        `include_response_indices` is false.
+    """
+    qkv_format = args.qkv_format
+
+    if not args.true_on_policy_mode:
+        # Model-precision callers hand native bf16/fp16 logits; chunks are upcast to fp32 downstream
+        assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
+    assert len(logits.shape) == 3, f"{logits.shape}"
+
+    if qkv_format == "thd":
+        assert logits.size(0) == 1, f"{logits.shape}"
+        logits = logits.squeeze(0)
+    else:
+        assert max_seq_lens is not None
+        logits = logits.view(-1, logits.size(-1))
+
+    if args.true_on_policy_mode:
+        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
+            logits = logits.div(args.rollout_temperature)
+        if getattr(args, "bf16", False):
+            logits = logits.to(torch.bfloat16)
+        elif getattr(args, "fp16", False):
+            logits = logits.to(torch.float16)
+
+    parallel_state = get_parallel_state()
+    cp_size = parallel_state.cp.size
+    end = 0
+    seq_start = 0
+    for i, (tokens, total_length, response_length) in enumerate(
+        zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+    ):
+        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+
+        if cp_size == 1:
+            if qkv_format == "bshd":
+                end = max_seq_len * i + total_length
+                start = end - response_length
+                logits_chunk = logits[start - 1 : end - 1]
+            else:
+                end += total_length
+                start = end - response_length
+                logits_chunk = logits[start - 1 : end - 1]
+            tokens_chunk = tokens[-response_length:] if response_length else tokens[0:0]
+            response_indices = range(response_length) if include_response_indices else ()
+        elif args.allgather_cp:
+            # THD concatenates samples before the CP split. BSHD splits each
+            # padded sample independently, then flattens the local batch.
+            if qkv_format == "bshd":
+                logits_local_len = max_seq_len // cp_size
+                logits_offset = i * logits_local_len
+                sample_start = 0
+            else:
+                logits_local_len = logits.size(0)
+                logits_offset = 0
+                sample_start = seq_start
+            cp_rank = parallel_state.cp.rank
+            chunk_start = cp_rank * logits_local_len
+            chunk_end = chunk_start + logits_local_len
+
+            prompt_length = total_length - response_length
+            resp_token_start = sample_start + prompt_length
+            resp_token_end = sample_start + total_length
+            logit_global_start = resp_token_start - 1
+            logit_global_end = resp_token_end - 1
+
+            s = max(logit_global_start, chunk_start)
+            e = min(logit_global_end, chunk_end)
+            if e <= s:
+                logits_chunk = logits[0:0]
+                tokens_chunk = tokens[0:0]
+                response_indices = ()
+            else:
+                logits_chunk = logits[logits_offset + s - chunk_start : logits_offset + e - chunk_start]
+                tokens_chunk = tokens[(s + 1) - sample_start : (e + 1) - sample_start]
+                response_indices = (
+                    range(
+                        s - logit_global_start,
+                        e - logit_global_start,
+                    )
+                    if include_response_indices
+                    else ()
+                )
+            assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
+        else:
+            # TODO: this is super ugly... do better abstraction.
+            chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+                total_length, response_length, qkv_format, max_seq_len
+            )
+
+            logits_0, logits_1 = logits[end : end + chunk_size], logits[end + chunk_size : end + 2 * chunk_size]
+            end += 2 * chunk_size
+
+            logits_0 = logits_0[logits_offset[0][0] - chunks_offset[0][0] : logits_offset[0][1] - chunks_offset[0][0]]
+            tokens_0 = tokens[tokens_offset[0][0] : tokens_offset[0][1]]
+
+            logits_1 = logits_1[logits_offset[1][0] - chunks_offset[1][0] : logits_offset[1][1] - chunks_offset[1][0]]
+            tokens_1 = tokens[tokens_offset[1][0] : tokens_offset[1][1]]
+
+            assert logits_0.size(0) == tokens_0.size(0), f"{logits_0.size(0)} vs {tokens_0.size(0)}"
+            assert logits_1.size(0) == tokens_1.size(0), f"{logits_1.size(0)} vs {tokens_1.size(0)}"
+
+            logits_chunk = torch.cat([logits_0, logits_1], dim=0)
+            tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
+            if include_response_indices:
+                prompt_length = total_length - response_length
+                response_indices = [
+                    *range(
+                        tokens_offset[0][0] - prompt_length,
+                        tokens_offset[0][1] - prompt_length,
+                    ),
+                    *range(
+                        tokens_offset[1][0] - prompt_length,
+                        tokens_offset[1][1] - prompt_length,
+                    ),
+                ]
+            else:
+                response_indices = ()
+
+        seq_start += total_length
+
+        if include_response_indices:
+            assert len(response_indices) == tokens_chunk.size(0)
+        yield logits_chunk, tokens_chunk, response_indices
+
+
+def get_responses(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    max_seq_lens: list[int] | None = None,
+====
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py:970:def calculate_log_probs_and_entropy(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-971-    logits,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-972-    tokens,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-973-    tp_group,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-974-    with_entropy: bool = False,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-975-    entropy_requires_grad: bool = True,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-976-    chunk_size: int = -1,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-977-    true_on_policy: bool = False,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-978-    vocab_size: int | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-979-    sampling_mask: torch.Tensor | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-980-    temperature: float = 1.0,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-981-    debug_unified_grad_fused_logprob: bool = False,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-982-):
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-983-    if true_on_policy:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-984-        assert temperature == 1.0, "true-on-policy scales logits in _iter_response_chunks"
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-985-        return _calculate_log_probs_and_entropy_true_on_policy(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-986-            logits,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-987-            tokens,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-988-            tp_group,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-989-            with_entropy=with_entropy,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-990-            entropy_requires_grad=entropy_requires_grad,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-991-            chunk_size=chunk_size,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-992-            vocab_size=vocab_size,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-993-            sampling_mask=sampling_mask,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-994-        )
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-995-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-996-    logits = logits.contiguous()
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-997-    entropy = None
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-998-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-999-    def compute_entropy(logits_chunk: torch.Tensor) -> torch.Tensor:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1000-        if entropy_requires_grad:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1001-            return compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk, temperature), tp_group)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1002-        with torch.no_grad():
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1003-            return compute_entropy_from_logits(_upcast_chunk_to_fp32(logits_chunk.detach(), temperature), tp_group)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1004-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1005-    if logits.size(0) != 0:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1006-        if chunk_size > 0:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1007-            num_chunks = (logits.size(0) - 1) // chunk_size + 1
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1008-            tokens_chunks = tokens.chunk(num_chunks, dim=0)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1009-            logits_chunks = logits.chunk(num_chunks, dim=0)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1010-            sampling_mask_chunks = (
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1011-                sampling_mask.chunk(num_chunks, dim=0) if sampling_mask is not None else [None] * num_chunks
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1012-            )
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1013-            log_probs = []
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1014-            for tokens_chunk, logits_chunk, sampling_mask_chunk in zip(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1015-                tokens_chunks, logits_chunks, sampling_mask_chunks, strict=True
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1016-            ):
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1017-                log_prob = compute_log_probs(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1018-                    _upcast_chunk_to_fp32(logits_chunk, temperature),
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1019-                    tokens_chunk,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1020-                    tp_group,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1021-                    sampling_mask=sampling_mask_chunk,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1022-                    debug_unified_grad_fused_logprob=debug_unified_grad_fused_logprob,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1023-                )
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1024-                log_probs.append(log_prob)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1025-            log_prob = torch.cat(log_probs, dim=0)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1026-            if with_entropy:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1027-                entropys = []
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1028-                for _, logits_chunk in zip(tokens_chunks, logits_chunks, strict=True):
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1029-                    entropy = compute_entropy(logits_chunk)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1030-                    entropys.append(entropy)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1031-                entropy = torch.cat(entropys, dim=0)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1032-        else:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1033-            log_prob = compute_log_probs(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1034-                _upcast_chunk_to_fp32(logits, temperature),
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1035-                tokens,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1036-                tp_group,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1037-                sampling_mask=sampling_mask,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1038-                debug_unified_grad_fused_logprob=debug_unified_grad_fused_logprob,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1039-            )
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1040-            if with_entropy:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1041-                entropy = compute_entropy(logits)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1042-    else:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1043-        log_prob = logits.new_zeros((0,), dtype=torch.float32)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1044-        if with_entropy:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1045-            entropy = logits.new_zeros((0,), dtype=torch.float32)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1046-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1047-    return log_prob, entropy
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1048-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1049-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1050-def _calculate_log_probs_and_entropy_true_on_policy(
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1051-    logits: torch.Tensor,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1052-    tokens: torch.Tensor,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1053-    tp_group: dist.ProcessGroup | None,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1054-    with_entropy: bool = False,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1055-    entropy_requires_grad: bool = True,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1056-    chunk_size: int = -1,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1057-    vocab_size: int | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1058-    sampling_mask: torch.Tensor | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1059-) -> tuple[torch.Tensor, torch.Tensor | None]:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1060-    """True-on-policy log-prob and entropy computation matching SGLang's scoring contract.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1061-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1062-    Args:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1063-        logits: Aligned local logits of shape ``[R, V_local]`` (already
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1064-            response-sliced and temperature-scaled by ``_iter_response_chunks``).
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1065-        tokens: Target tokens of shape ``[R]``.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1066-        tp_group: Tensor-parallel process group for vocab gather.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1067-        with_entropy: If True, also compute entropy.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1068-        entropy_requires_grad: If False, compute entropy as an observed metric
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1069-            without attaching it to the autograd graph.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1070-        chunk_size: Maximum number of response rows processed at once. A
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1071-            non-positive value processes all rows together.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1072-        vocab_size: Real tokenizer vocab size. If provided, padded logits are
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1073-            truncated after the full-vocab gather and before ``log_softmax``.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1074-        sampling_mask: Optional local-vocabulary support used to normalize
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1075-            log-probabilities. Entropy remains normalized over the full vocab.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1076-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1077-    Returns:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1078-        Tuple of ``(log_probs, entropy)`` where *log_probs* has shape ``[R]``
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1079-        and *entropy* has shape ``[R]`` or is ``None``.
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1080-    """
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1081-    if logits.size(0) == 0:
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1082-        log_prob = logits.new_zeros((0,))
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1083-        entropy = logits.new_zeros((0,)) if with_entropy else None
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1084-        return log_prob, entropy
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1085-
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1086-    log_prob_logits = _apply_sampling_mask(logits, sampling_mask)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1087-    full_logits = _gather_true_on_policy_full_logits(log_prob_logits, tp_group, vocab_size=vocab_size)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1088-    _maybe_dump_top_logprob_backward("full_logits", full_logits)
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1089-    entropy_logits = None
+/root/miles/miles/backends/training_utils/loss/hub/math_utils.py-1090-    if with_entropy:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py:17:def _iter_response_chunks(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-18-    logits: torch.Tensor,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-19-    *,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-20-    args: Namespace,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-21-    unconcat_tokens: list[torch.Tensor],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-22-    total_lengths: list[int],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-23-    response_lengths: list[int],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-24-    max_seq_lens: list[int] | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-25-    include_response_indices: bool,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-26-) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-27-    """Yield response logits, tokens, and original response indices per sample.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-28-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-29-    After squeezing batch dimension and applying temperature scaling, this
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-30-    function extracts the logits and tokens corresponding to response segments
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-31-    for each sample. When context parallelism is disabled, it slices directly
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-32-    from the concatenated sequence. With context parallelism enabled, it
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-33-    handles split sequences across ranks.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-34-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-35-    Args:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-36-        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, 1]`
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-37-            (value). Must be float32.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-38-        args: Configuration containing `rollout_temperature` for scaling.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-39-        unconcat_tokens: List of token tensors (prompt+response) per sample.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-40-        total_lengths: Total sequence lengths (prompt+response) per sample.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-41-        response_lengths: Response segment lengths per sample.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-42-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-43-    Yields:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-44-        Tuple of `(logits_chunk, tokens_chunk, response_indices)`, where
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-45-        `logits_chunk` is shape `[R, V]` (policy) or `[R, 1]` (value), and
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-46-        `tokens_chunk` is shape `[R]` (1D int64). `response_indices` maps every
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-47-        local row back to the full response. The mapping is empty when
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-48-        `include_response_indices` is false.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-49-    """
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-50-    qkv_format = args.qkv_format
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-51-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-52-    if not args.true_on_policy_mode:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-53-        # Model-precision callers hand native bf16/fp16 logits; chunks are upcast to fp32 downstream
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-54-        assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-55-    assert len(logits.shape) == 3, f"{logits.shape}"
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-56-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-57-    if qkv_format == "thd":
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-58-        assert logits.size(0) == 1, f"{logits.shape}"
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-59-        logits = logits.squeeze(0)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-60-    else:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-61-        assert max_seq_lens is not None
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-62-        logits = logits.view(-1, logits.size(-1))
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-63-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-64-    if args.true_on_policy_mode:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-65-        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-66-            logits = logits.div(args.rollout_temperature)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-67-        if getattr(args, "bf16", False):
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-68-            logits = logits.to(torch.bfloat16)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-69-        elif getattr(args, "fp16", False):
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-70-            logits = logits.to(torch.float16)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-71-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-72-    parallel_state = get_parallel_state()
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-73-    cp_size = parallel_state.cp.size
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-74-    end = 0
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-75-    seq_start = 0
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-76-    for i, (tokens, total_length, response_length) in enumerate(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-77-        zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-78-    ):
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-79-        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-80-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-81-        if cp_size == 1:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-82-            if qkv_format == "bshd":
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-83-                end = max_seq_len * i + total_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-84-                start = end - response_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-85-                logits_chunk = logits[start - 1 : end - 1]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-86-            else:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-87-                end += total_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-88-                start = end - response_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-89-                logits_chunk = logits[start - 1 : end - 1]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-90-            tokens_chunk = tokens[-response_length:] if response_length else tokens[0:0]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-91-            response_indices = range(response_length) if include_response_indices else ()
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-92-        elif args.allgather_cp:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-93-            # THD concatenates samples before the CP split. BSHD splits each
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-94-            # padded sample independently, then flattens the local batch.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-95-            if qkv_format == "bshd":
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-96-                logits_local_len = max_seq_len // cp_size
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-97-                logits_offset = i * logits_local_len
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-98-                sample_start = 0
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-99-            else:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-100-                logits_local_len = logits.size(0)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-101-                logits_offset = 0
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-102-                sample_start = seq_start
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-103-            cp_rank = parallel_state.cp.rank
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-104-            chunk_start = cp_rank * logits_local_len
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-105-            chunk_end = chunk_start + logits_local_len
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-106-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-107-            prompt_length = total_length - response_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-108-            resp_token_start = sample_start + prompt_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-109-            resp_token_end = sample_start + total_length
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-110-            logit_global_start = resp_token_start - 1
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-111-            logit_global_end = resp_token_end - 1
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-112-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-113-            s = max(logit_global_start, chunk_start)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-114-            e = min(logit_global_end, chunk_end)
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-115-            if e <= s:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-116-                logits_chunk = logits[0:0]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-117-                tokens_chunk = tokens[0:0]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-118-                response_indices = ()
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-119-            else:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-120-                logits_chunk = logits[logits_offset + s - chunk_start : logits_offset + e - chunk_start]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-121-                tokens_chunk = tokens[(s + 1) - sample_start : (e + 1) - sample_start]
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-122-                response_indices = (
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-123-                    range(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-124-                        s - logit_global_start,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-125-                        e - logit_global_start,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-126-                    )
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-127-                    if include_response_indices
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-128-                    else ()
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-129-                )
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-130-            assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-131-        else:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-132-            # TODO: this is super ugly... do better abstraction.
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-133-            chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-134-                total_length, response_length, qkv_format, max_seq_len
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-135-            )
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-136-
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-137-            logits_0, logits_1 = logits[end : end + chunk_size], logits[end + chunk_size : end + 2 * chunk_size]
+--
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py:173:def get_responses(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-174-    logits: torch.Tensor,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-175-    *,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-176-    args: Namespace,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-177-    unconcat_tokens: list[torch.Tensor],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-178-    total_lengths: list[int],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-179-    response_lengths: list[int],
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-180-    max_seq_lens: list[int] | None = None,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-181-) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-182-    """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample."""
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-183-    for logits_chunk, tokens_chunk, _ in _iter_response_chunks(
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-184-        logits,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-185-        args=args,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-186-        unconcat_tokens=unconcat_tokens,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-187-        total_lengths=total_lengths,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-188-        response_lengths=response_lengths,
+/root/miles/miles/backends/training_utils/loss/hub/logit_processors.py-189-        max_seq_lens=max_seq_lens,

@@ -1,0 +1,634 @@
+===== terminal_rl/proxy/__init__.py =====
+===== terminal_rl/proxy/__main__.py =====
+     1	"""python -m terminal_rl.proxy --model-path /models/GLM-4.7-Flash --engine-url http://127.0.0.1:30000 --port 8100"""
+     2	
+     3	import argparse
+     4	import json
+     5	import logging
+     6	
+     7	from aiohttp import web
+     8	from transformers import AutoTokenizer
+     9	
+    10	from terminal_rl.proxy.server import ProxyApp
+    11	
+    12	
+    13	def main(argv=None):
+    14	    p = argparse.ArgumentParser(prog="terminal_rl.proxy")
+    15	    p.add_argument("--model-path", required=True, help="HF model or tokenizer dir (chat template is read from it)")
+    16	    p.add_argument("--engine-url", required=True, help="SGLang router/server base URL")
+    17	    p.add_argument("--host", default="0.0.0.0")
+    18	    p.add_argument("--port", type=int, default=8100)
+    19	    p.add_argument("--served-model-name", default="policy")
+    20	    p.add_argument("--chat-template-kwargs", default="{}", help="JSON object passed to apply_chat_template")
+    21	    p.add_argument("--reasoning-parser", default="think", choices=["think", "none"])
+    22	    p.add_argument("--tool-call-parser", default="none", choices=["glm47", "none"])
+    23	    p.add_argument("--context-length", type=int, default=65536)
+    24	    p.add_argument("--default-max-tokens", type=int, default=8192)
+    25	    p.add_argument("--log-level", default="INFO")
+    26	    args = p.parse_args(argv)
+    27	
+    28	    logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    29	    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
+    30	    proxy = ProxyApp(
+    31	        tokenizer,
+    32	        args.engine_url,
+    33	        served_model_name=args.served_model_name,
+    34	        template_kwargs=json.loads(args.chat_template_kwargs),
+    35	        reasoning_parser=args.reasoning_parser,
+    36	        tool_call_parser=args.tool_call_parser,
+    37	        context_length=args.context_length,
+    38	        default_max_tokens=args.default_max_tokens,
+    39	    )
+    40	    web.run_app(proxy.build_app(), host=args.host, port=args.port, access_log=None)
+    41	
+    42	
+    43	if __name__ == "__main__":
+    44	    main()
+===== terminal_rl/proxy/engine.py =====
+     1	"""Client for the SGLang router / server ``/generate`` endpoint (token in, token out)."""
+     2	
+     3	import aiohttp
+     4	
+     5	
+     6	class EngineError(RuntimeError):
+     7	    pass
+     8	
+     9	
+    10	class EngineClient:
+    11	    def __init__(self, url: str, timeout_s: float = 3600.0):
+    12	        self.url = url.rstrip("/")
+    13	        self.timeout = aiohttp.ClientTimeout(total=timeout_s)
+    14	        self._session: aiohttp.ClientSession | None = None
+    15	
+    16	    async def _http(self) -> aiohttp.ClientSession:
+    17	        if self._session is None or self._session.closed:
+    18	            self._session = aiohttp.ClientSession(timeout=self.timeout)
+    19	        return self._session
+    20	
+    21	    async def generate(self, input_ids: list[int], sampling_params: dict) -> dict:
+    22	        payload = {"input_ids": input_ids, "sampling_params": sampling_params, "return_logprob": True}
+    23	        http = await self._http()
+    24	        async with http.post(f"{self.url}/generate", json=payload) as resp:
+    25	            if resp.status != 200:
+    26	                raise EngineError(f"engine returned {resp.status}: {(await resp.text())[:500]}")
+    27	            out = await resp.json()
+    28	        meta = out["meta_info"]
+    29	        pairs = meta.get("output_token_logprobs") or []
+    30	        finish = meta.get("finish_reason") or {}
+    31	        return {
+    32	            "output_ids": [int(p[1]) for p in pairs],
+    33	            "log_probs": [float(p[0]) for p in pairs],
+    34	            "finish_reason": "length" if finish.get("type") == "length" else "stop",
+    35	            "cached_tokens": meta.get("cached_tokens", 0),
+    36	        }
+    37	
+    38	    async def close(self):
+    39	        if self._session is not None:
+    40	            await self._session.close()
+===== terminal_rl/proxy/parsing.py =====
+     1	"""Turn engine output ids into an OpenAI chat message (reasoning split + tool calls).
+     2	
+     3	Mirrors what SGLang's reasoning parser (Qwen3Detector, used for the ``<think>`` families) and the GLM-4.7 function-call
+     4	detector return from the chat endpoint, so agents see the same message shape as in our eval runs.
+     5	"""
+     6	
+     7	import json
+     8	import re
+     9	import uuid
+    10	
+    11	THINK_START = "<think>"
+    12	THINK_END = "</think>"
+    13	
+    14	
+    15	class ReasoningParser:
+    16	    def __init__(self, think_start: str = THINK_START, think_end: str = THINK_END):
+    17	        self.think_start = think_start
+    18	        self.think_end = think_end
+    19	
+    20	    def split(self, text: str, in_reasoning: bool) -> tuple[str | None, str]:
+    21	        if self.think_start in text:
+    22	            in_reasoning = True
+    23	            text = text.replace(self.think_start, "", 1)
+    24	        if not in_reasoning:
+    25	            return None, text.strip()
+    26	        if self.think_end not in text:
+    27	            # Still thinking when the output stopped.
+    28	            return text.strip(), ""
+    29	        reasoning, content = text.split(self.think_end, 1)
+    30	        return reasoning.strip(), content.strip()
+    31	
+    32	
+    33	class Glm47ToolParser:
+    34	    """``<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>``"""
+    35	
+    36	    _call = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+    37	    _arg = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
+    38	
+    39	    def parse(self, text: str) -> tuple[str, list[dict]]:
+    40	        if "<tool_call>" not in text:
+    41	            return text, []
+    42	        content = text.split("<tool_call>", 1)[0].strip()
+    43	        calls = []
+    44	        for body in self._call.findall(text):
+    45	            name = body.split("<arg_key>", 1)[0].strip()
+    46	            arguments = {}
+    47	            for key, value in self._arg.findall(body):
+    48	                try:
+    49	                    arguments[key.strip()] = json.loads(value)
+    50	                except json.JSONDecodeError:
+    51	                    arguments[key.strip()] = value
+    52	            calls.append(
+    53	                {
+    54	                    "id": f"call_{uuid.uuid4().hex[:24]}",
+    55	                    "type": "function",
+    56	                    "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+    57	                }
+    58	            )
+    59	        return content, calls
+    60	
+    61	
+    62	TOOL_PARSERS = {"glm47": Glm47ToolParser, "none": None}
+    63	REASONING_PARSERS = {"think": ReasoningParser, "none": None}
+    64	
+    65	
+    66	class OutputParser:
+    67	    def __init__(self, tokenizer, reasoning_parser: str = "think", tool_call_parser: str = "none"):
+    68	        self.tokenizer = tokenizer
+    69	        self.reasoning = REASONING_PARSERS[reasoning_parser]() if REASONING_PARSERS[reasoning_parser] else None
+    70	        tool_cls = TOOL_PARSERS[tool_call_parser]
+    71	        self.tools = tool_cls() if tool_cls else None
+    72	        self.special_ids = set(tokenizer.all_special_ids)
+    73	
+    74	    def starts_in_reasoning(self, prompt_ids: list[int]) -> bool:
+    75	        if self.reasoning is None:
+    76	            return False
+    77	        tail = self.tokenizer.decode(prompt_ids[-8:], skip_special_tokens=False)
+    78	        return tail.rstrip().endswith(self.reasoning.think_start)
+    79	
+    80	    def to_message(self, prompt_ids: list[int], output_ids: list[int], finish_reason: str) -> tuple[dict, str]:
+    81	        ids = output_ids
+    82	        if finish_reason == "stop" and ids and ids[-1] in self.special_ids:
+    83	            ids = ids[:-1]
+    84	        text = self.tokenizer.decode(ids, skip_special_tokens=False)
+    85	        reasoning = None
+    86	        if self.reasoning is not None:
+    87	            reasoning, text = self.reasoning.split(text, self.starts_in_reasoning(prompt_ids))
+    88	        tool_calls = []
+    89	        if self.tools is not None:
+    90	            text, tool_calls = self.tools.parse(text)
+    91	        message = {"role": "assistant", "content": text if (text or not tool_calls) else None}
+    92	        if reasoning:
+    93	            message["reasoning_content"] = reasoning
+    94	        if tool_calls:
+    95	            message["tool_calls"] = tool_calls
+    96	            if finish_reason == "stop":
+    97	                finish_reason = "tool_calls"
+    98	        return message, finish_reason
+===== terminal_rl/proxy/server.py =====
+     1	"""OpenAI-compatible chat endpoint in front of the rollout engine.
+     2	
+     3	Agents (Terminus-2 through LiteLLM, our tool-calling agent) get ``http://<proxy>/s/<session_id>/v1`` as their base URL.
+     4	Every request is turned into token ids for the session, sent to SGLang's ``/generate``, and the reply is parsed back into
+     5	an OpenAI chat completion. When the episode is over the rollout function calls ``POST /s/<session_id>/finish`` and gets
+     6	the slime samples of that session.
+     7	
+     8	    POST /s/{sid}/v1/chat/completions   (also /v1/chat/completions with "session_id" in the body)
+     9	    POST /s/{sid}/finish                -> {"samples": [Sample.to_dict(), ...]}
+    10	    GET  /health, GET /v1/models
+    11	"""
+    12	
+    13	import json
+    14	import logging
+    15	import time
+    16	import uuid
+    17	
+    18	from aiohttp import web
+    19	
+    20	from terminal_rl.proxy.engine import EngineClient
+    21	from terminal_rl.proxy.parsing import OutputParser
+    22	from terminal_rl.proxy.session import MessageRenderer, SessionStore
+    23	
+    24	logger = logging.getLogger(__name__)
+    25	
+    26	
+    27	def _error(status: int, message: str, err_type: str = "BadRequestError") -> web.Response:
+    28	    return web.json_response({"error": {"message": message, "type": err_type, "code": status}}, status=status)
+    29	
+    30	
+    31	class ProxyApp:
+    32	    def __init__(self, tokenizer, engine_url: str, *, served_model_name: str = "policy", template_kwargs=None,
+    33	                 reasoning_parser: str = "think", tool_call_parser: str = "none", context_length: int = 65536,
+    34	                 default_max_tokens: int = 8192):
+    35	        self.tokenizer = tokenizer
+    36	        self.engine = EngineClient(engine_url)
+    37	        self.store = SessionStore(MessageRenderer(tokenizer, template_kwargs))
+    38	        self.parser = OutputParser(tokenizer, reasoning_parser, tool_call_parser)
+    39	        self.served_model_name = served_model_name
+    40	        self.context_length = context_length
+    41	        self.default_max_tokens = default_max_tokens
+    42	        self.num_requests = 0
+    43	
+    44	    def build_app(self) -> web.Application:
+    45	        app = web.Application(client_max_size=256 * 1024 * 1024)
+    46	        app.router.add_post("/s/{sid}/v1/chat/completions", self.chat_completions)
+    47	        app.router.add_post("/v1/chat/completions", self.chat_completions)
+    48	        app.router.add_post("/s/{sid}/finish", self.finish)
+    49	        app.router.add_get("/health", self.health)
+    50	        app.router.add_get("/v1/models", self.models)
+    51	        app.router.add_get("/s/{sid}/v1/models", self.models)
+    52	        app.on_cleanup.append(self._cleanup)
+    53	        return app
+    54	
+    55	    async def _cleanup(self, app):
+    56	        await self.engine.close()
+    57	
+    58	    async def health(self, request):
+    59	        return web.json_response({"status": "ok", "sessions": len(self.store), "requests": self.num_requests})
+    60	
+    61	    async def models(self, request):
+    62	        return web.json_response({"object": "list", "data": [{"id": self.served_model_name, "object": "model"}]})
+    63	
+    64	    def _sampling_params(self, body: dict, prompt_len: int) -> dict:
+    65	        max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or self.default_max_tokens
+    66	        params = {
+    67	            "max_new_tokens": max(1, min(int(max_tokens), self.context_length - prompt_len)),
+    68	            "temperature": body.get("temperature", 1.0),
+    69	            "top_p": body.get("top_p", 1.0),
+    70	            "skip_special_tokens": False,
+    71	            "no_stop_trim": True,
+    72	        }
+    73	        if body.get("top_k") is not None:
+    74	            params["top_k"] = body["top_k"]
+    75	        return params
+    76	
+    77	    async def chat_completions(self, request: web.Request) -> web.Response:
+    78	        try:
+    79	            body = await request.json()
+    80	        except json.JSONDecodeError:
+    81	            return _error(400, "request body is not JSON")
+    82	        sid = request.match_info.get("sid") or body.get("session_id")
+    83	        if not sid:
+    84	            return _error(400, "no session id (use /s/<session_id>/v1 as base URL)")
+    85	        messages = body.get("messages") or []
+    86	        if not messages:
+    87	            return _error(400, "messages must not be empty")
+    88	        self.num_requests += 1
+    89	
+    90	        session = self.store.get(sid)
+    91	        async with session.lock:
+    92	            try:
+    93	                input_ids = session.prompt_ids(messages, body.get("tools"))
+    94	            except Exception as e:  # template errors are client errors
+    95	                logger.exception("session %s: cannot build prompt", sid)
+    96	                return _error(400, f"cannot apply chat template: {e}")
+    97	            if len(input_ids) >= self.context_length:
+    98	                return _error(
+    99	                    400,
+   100	                    f"This model's maximum context length is {self.context_length} tokens. However, your messages "
+   101	                    f"resulted in {len(input_ids)} tokens. Please reduce the length of the messages.",
+   102	                )
+   103	            try:
+   104	                out = await self.engine.generate(input_ids, self._sampling_params(body, len(input_ids)))
+   105	            except Exception as e:
+   106	                logger.exception("session %s: engine call failed", sid)
+   107	                return _error(502, f"engine error: {e}", "InternalServerError")
+   108	            session.add_output(out["output_ids"], out["log_probs"], out["finish_reason"])
+   109	
+   110	        message, finish_reason = self.parser.to_message(input_ids, out["output_ids"], out["finish_reason"])
+   111	        n_out = len(out["output_ids"])
+   112	        return web.json_response(
+   113	            {
+   114	                "id": f"chatcmpl-{uuid.uuid4().hex}",
+   115	                "object": "chat.completion",
+   116	                "created": int(time.time()),
+   117	                "model": body.get("model") or self.served_model_name,
+   118	                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason, "logprobs": None}],
+   119	                "usage": {
+   120	                    "prompt_tokens": len(input_ids),
+   121	                    "completion_tokens": n_out,
+   122	                    "total_tokens": len(input_ids) + n_out,
+   123	                    "prompt_tokens_details": {"cached_tokens": out.get("cached_tokens", 0)},
+   124	                },
+   125	            }
+   126	        )
+   127	
+   128	    async def finish(self, request: web.Request) -> web.Response:
+   129	        sid = request.match_info["sid"]
+   130	        samples = self.store.finish(sid)
+   131	        return web.json_response({"session_id": sid, "samples": [s.to_dict() for s in samples]})
+===== terminal_rl/proxy/session.py =====
+     1	"""Per-session token bookkeeping.
+     2	
+     3	A session is one agent episode. We keep the token ids exactly as the engine saw and produced them and append each
+     4	turn to the same buffer, so the model's own outputs are never re-tokenized and the episode comes out as a single
+     5	slime ``Sample`` (prompt = first request, response = everything after it, loss only on generated tokens).
+     6	"""
+     7	
+     8	import asyncio
+     9	import logging
+    10	import time
+    11	
+    12	from slime.utils.types import Sample
+    13	
+    14	logger = logging.getLogger(__name__)
+    15	
+    16	# Same probe message slime's MultiTurnLossMaskGenerator uses to cut single messages out of a rendered conversation.
+    17	_PROBE = {"role": "user", "content": "FOR CALCULATING LOSS MASK ONLY"}
+    18	
+    19	
+    20	class MessageRenderer:
+    21	    """Token ids of single messages as they appear inside a conversation (the slime ``mask_utils`` trick)."""
+    22	
+    23	    def __init__(self, tokenizer, template_kwargs: dict | None = None):
+    24	        self.tokenizer = tokenizer
+    25	        self.template_kwargs = dict(template_kwargs or {})
+    26	        self._probe_ids = self._apply([_PROBE])
+    27	        self.generation_prompt_ids = self._apply([_PROBE], add_generation_prompt=True)[len(self._probe_ids) :]
+    28	        self.turn_end_ids = self._assistant_turn_end()
+    29	        self.role_header_ids = self._role_headers()
+    30	
+    31	    def _apply(self, messages, tools=None, add_generation_prompt=False) -> list[int]:
+    32	        return list(
+    33	            self.tokenizer.apply_chat_template(
+    34	                messages,
+    35	                tools=tools,
+    36	                tokenize=True,
+    37	                add_generation_prompt=add_generation_prompt,
+    38	                return_dict=False,
+    39	                **self.template_kwargs,
+    40	            )
+    41	        )
+    42	
+    43	    def conversation(self, messages: list[dict], tools: list[dict] | None = None) -> list[int]:
+    44	        return self._apply(messages, tools=tools, add_generation_prompt=True)
+    45	
+    46	    def message(self, message: dict) -> list[int]:
+    47	        ids = self._apply([_PROBE, message])
+    48	        if ids[: len(self._probe_ids)] != self._probe_ids:
+    49	            raise ValueError(f"cannot render a {message.get('role')} message on its own")
+    50	        return ids[len(self._probe_ids) :]
+    51	
+    52	    def _assistant_turn_end(self) -> list[int]:
+    53	        """What the template renders after an assistant message's text (e.g. ``<|im_end|>\\n`` for Qwen)."""
+    54	        marker = "§§END§§"
+    55	        ids = self.message({"role": "assistant", "content": marker})
+    56	        text = self.tokenizer.decode(ids, skip_special_tokens=False)
+    57	        tail = text.split(marker, 1)[1] if marker in text else ""
+    58	        return self.tokenizer.encode(tail, add_special_tokens=False) if tail else []
+    59	
+    60	    def _role_headers(self) -> set[int]:
+    61	        headers = set()
+    62	        for role in ("user", "system"):
+    63	            try:
+    64	                ids = self.message({"role": role, "content": "x"})
+    65	            except Exception:
+    66	                continue
+    67	            if ids and ids[0] in self.tokenizer.all_special_ids:
+    68	                headers.add(ids[0])
+    69	        return headers
+    70	
+    71	    def close_turn(self, output_ids: list[int]) -> tuple[list[int], list[int]]:
+    72	        """Split an engine output into the ids we keep for the turn and template ids that still have to follow it."""
+    73	        if output_ids and output_ids[-1] in self.role_header_ids:
+    74	            # GLM-style models stop on the next role header, which the template renders as part of the next message.
+    75	            return output_ids[:-1], []
+    76	        if output_ids and self.turn_end_ids and output_ids[-1] == self.turn_end_ids[0]:
+    77	            return output_ids, self.turn_end_ids[1:]
+    78	        return output_ids, []
+    79	
+    80	
+    81	class Session:
+    82	    def __init__(self, sid: str, renderer: MessageRenderer):
+    83	        self.sid = sid
+    84	        self.renderer = renderer
+    85	        self.lock = asyncio.Lock()
+    86	        self.tokens: list[int] = []
+    87	        self.loss_mask: list[int] = []
+    88	        self.rollout_log_probs: list[float] = []
+    89	        self.prompt_length = 0
+    90	        self.num_messages = 0
+    91	        self.num_turns = 0
+    92	        self.status = Sample.Status.COMPLETED
+    93	        self.created = time.time()
+    94	
+    95	    def _extend(self, ids: list[int], mask: int, log_probs: list[float] | None = None):
+    96	        self.tokens.extend(ids)
+    97	        self.loss_mask.extend([mask] * len(ids))
+    98	        self.rollout_log_probs.extend(log_probs if log_probs is not None else [0.0] * len(ids))
+    99	
+   100	    def prompt_ids(self, messages: list[dict], tools: list[dict] | None = None) -> list[int]:
+   101	        if not self.tokens:
+   102	            ids = self.renderer.conversation(messages, tools)
+   103	            self._extend(ids, 0)
+   104	            self.prompt_length = len(ids)
+   105	        else:
+   106	            # messages[: num_messages] are already in the buffer; messages[num_messages] is the reply we returned.
+   107	            for message in messages[self.num_messages + 1 :]:
+   108	                self._extend(self.renderer.message(message), 0)
+   109	            self._extend(self.renderer.generation_prompt_ids, 0)
+   110	        self.num_messages = len(messages)
+   111	        return list(self.tokens)
+   112	
+   113	    def add_output(self, output_ids: list[int], log_probs: list[float], finish_reason: str):
+   114	        kept, follow = self.renderer.close_turn(output_ids)
+   115	        self._extend(kept, 1, log_probs[: len(kept)])
+   116	        self._extend(follow, 0)
+   117	        self.num_turns += 1
+   118	        if finish_reason == "length":
+   119	            self.status = Sample.Status.TRUNCATED
+   120	
+   121	    def to_samples(self) -> list[Sample]:
+   122	        if not self.num_turns:
+   123	            return []
+   124	        response_length = len(self.tokens) - self.prompt_length
+   125	        return [
+   126	            Sample(
+   127	                tokens=list(self.tokens),
+   128	                response_length=response_length,
+   129	                loss_mask=self.loss_mask[self.prompt_length :],
+   130	                rollout_log_probs=self.rollout_log_probs[self.prompt_length :],
+   131	                status=self.status,
+   132	                session_id=self.sid,
+   133	                metadata={"num_turns": self.num_turns},
+   134	            )
+   135	        ]
+   136	
+   137	
+   138	class SessionStore:
+   139	    def __init__(self, renderer: MessageRenderer):
+   140	        self.renderer = renderer
+   141	        self._sessions: dict[str, Session] = {}
+   142	
+   143	    def get(self, sid: str) -> Session:
+   144	        session = self._sessions.get(sid)
+   145	        if session is None:
+   146	            session = self._sessions[sid] = Session(sid, self.renderer)
+   147	        return session
+   148	
+   149	    def finish(self, sid: str) -> list[Sample]:
+   150	        session = self._sessions.pop(sid, None)
+   151	        if session is None:
+   152	            logger.warning("finish for unknown session %s", sid)
+   153	            return []
+   154	        return session.to_samples()
+   155	
+   156	    def __len__(self):
+   157	        return len(self._sessions)
+===== terminal_rl/__init__.py =====
+===== terminal_rl/agent.py =====
+     1	"""Terminus-2 with explorer sub-agents (what the rollout runs since the GLM switch).
+     2	
+     3	Before the main agent starts, ``helpers`` explorers (plain Terminus-2, JSON parser, a few turns, each in its own tmux
+     4	session of the same task container) look around concurrently and report back; their reports are appended to the
+     5	task. Explorers talk to the same proxy base URL as the main agent (``/s/<episode>/v1``) and name themselves with their
+     6	own session id ``<episode>/explore-<k>`` (LiteLLM sends it as ``X-Session-ID`` and in the body); the main agent's
+     7	session id is the episode id. Everything else is Terminus-2 as configured through TERMINUS_KWARGS (parser, context
+     8	size and proactive summarization, max_tokens, client timeout, interleaved reasoning).
+     9	"""
+    10	
+    11	import asyncio
+    12	import logging
+    13	from pathlib import Path
+    14	
+    15	from harbor.agents.terminus_2 import Terminus2
+    16	from harbor.agents.terminus_2.tmux_session import TmuxSession
+    17	from harbor.models.agent.context import AgentContext
+    18	
+    19	logger = logging.getLogger(__name__)
+    20	
+    21	EXPLORER_TASK = ("Another agent is about to work on the task below. Do not try to solve it. Use a few quick commands to "
+    22	                 "look around (relevant files, tools, versions, constraints), then reply with task_complete true and put "
+    23	                 "a short report of what you found in your analysis.\n\nTask:\n")
+    24	
+    25	
+    26	class ExploringTerminus2(Terminus2):
+    27	    def __init__(self, *args, helpers: int = 0, helper_max_turns: int = 6, **kwargs):
+    28	        self._helpers = int(helpers)
+    29	        self._helper_max_turns = helper_max_turns
+    30	        self._sub_kwargs = {k: kwargs[k] for k in ("model_name", "api_base", "model_info", "llm_call_kwargs",
+    31	                                                   "temperature", "interleaved_thinking") if k in kwargs}
+    32	        super().__init__(*args, **kwargs)
+    33	
+    34	    async def _explore(self, k: int, instruction: str, environment) -> str:
+    35	        sub = Terminus2(logs_dir=Path(self.logs_dir) / f"explore-{k}", session_id=f"{self._session_id}/explore-{k}",
+    36	                        parser_name="json", enable_summarize=False, record_terminal_session=False,
+    37	                        max_turns=self._helper_max_turns, suppress_max_turns_warning=True, **self._sub_kwargs)
+    38	        sess = TmuxSession(session_name=f"explore-{k}", environment=environment,
+    39	                           logging_path=Path("/logs/agent") / f"explore-{k}.pane", local_asciinema_recording_path=None,
+    40	                           remote_asciinema_recording_path=None, user=environment.default_user)
+    41	        await sess.start()
+    42	        sub._session = sess
+    43	        try:
+    44	            await sub.run(EXPLORER_TASK + instruction, environment, AgentContext())
+    45	        except Exception:
+    46	            logger.exception("explorer %d failed", k)
+    47	        for m in reversed(sub._chat.messages if sub._chat else []):
+    48	            if m.get("role") == "assistant":
+    49	                return (m.get("content") or "")[-1500:]
+    50	        return ""
+    51	
+    52	    async def run(self, instruction, environment, context):
+    53	        if self._helpers:
+    54	            reports = await asyncio.gather(*[self._explore(k, instruction, environment) for k in range(self._helpers)])
+    55	            instruction += "\n\nNotes from helper agents that already looked around:\n" + "\n\n".join(
+    56	                f"[helper {k}] {r}" for k, r in enumerate(reports))
+    57	        return await super().run(instruction, environment, context)
+===== terminal_rl/rollout.py =====
+     1	"""slime custom generate function: one Terminus-2 episode per sample, through the agent proxy.
+     2	
+     3	    --custom-generate-function-path terminal_rl.rollout.generate
+     4	
+     5	The episode runs as a Harbor trial in-process (task sandbox on Modal) with ``terminal_rl.agent.ExploringTerminus2``
+     6	(Terminus-2 plus explorer sub-agents); the main agent and its explorers talk to the proxy at
+     7	``$TERMINAL_RL_PROXY/s/<session_id>/v1``. When the trial is over we fetch the episode's samples from the proxy (the
+     8	main agent's and the explorers'), give every one of them the episode's reward and the prompt's GRPO group, and hand
+     9	them to slime.
+    10	
+    11	Env:
+    12	  TERMINAL_RL_PROXY      proxy base URL (default http://127.0.0.1:8100)
+    13	  HARBOR_TASKS_DIR       one Harbor task dir per sample.metadata["instance_id"]
+    14	  HARBOR_ENV_TYPE        Harbor environment type (default modal)
+    15	  TERMINUS_KWARGS        JSON merged into the Terminus-2 kwargs below
+    16	  HARBOR_TRIALS_DIR      where trial dirs go (default /tmp/harbor_trials)
+    17	"""
+    18	
+    19	import json
+    20	import logging
+    21	import os
+    22	import uuid
+    23	from pathlib import Path
+    24	
+    25	import aiohttp
+    26	
+    27	from slime.utils.types import Sample
+    28	
+    29	logger = logging.getLogger(__name__)
+    30	
+    31	TERMINUS_DEFAULTS = {
+    32	    "parser_name": "json",
+    33	    "temperature": 1.0,
+    34	    "helpers": 2,
+    35	    "record_terminal_session": False,
+    36	    "model_info": {"max_input_tokens": 65536, "max_output_tokens": 8192,
+    37	                   "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+    38	}
+    39	
+    40	
+    41	def _proxy() -> str:
+    42	    return os.environ.get("TERMINAL_RL_PROXY", "http://127.0.0.1:8100").rstrip("/")
+    43	
+    44	
+    45	async def _finish(sid: str) -> list[Sample]:
+    46	    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as http:
+    47	        async with http.post(f"{_proxy()}/s/{sid}/finish", json={}) as resp:
+    48	            resp.raise_for_status()
+    49	            data = await resp.json()
+    50	    return [Sample.from_dict(d) for d in data["samples"]]
+    51	
+    52	
+    53	async def _run_trial(sid: str, task_dir: Path, sampling_params: dict) -> float:
+    54	    from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+    55	    from harbor.trial.trial import Trial
+    56	
+    57	    kwargs = dict(TERMINUS_DEFAULTS)
+    58	    kwargs.update(json.loads(os.environ.get("TERMINUS_KWARGS", "{}")))
+    59	    kwargs["api_base"] = f"{_proxy()}/s/{sid}/v1"
+    60	    kwargs["session_id"] = sid  # explorers use f"{sid}/explore-{k}"
+    61	    kwargs["llm_call_kwargs"] = {**kwargs.get("llm_call_kwargs", {}),
+    62	                                 "max_tokens": sampling_params.get("max_new_tokens", 8192)}
+    63	    config = TrialConfig(
+    64	        task=TaskConfig(path=task_dir),
+    65	        trial_name=sid,
+    66	        trials_dir=Path(os.environ.get("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")),
+    67	        agent=AgentConfig(import_path="terminal_rl.agent:ExploringTerminus2", model_name="hosted_vllm/policy",
+    68	                          kwargs=kwargs),
+    69	        environment=EnvironmentConfig(type=os.environ.get("HARBOR_ENV_TYPE", "modal")),
+    70	    )
+    71	    trial = await Trial.create(config)
+    72	    result = await trial.run()
+    73	    rewards = (result.verifier_result.rewards if result.verifier_result else None) or {}
+    74	    return float(rewards.get("reward", 0.0))
+    75	
+    76	
+    77	async def generate(args, sample: Sample, sampling_params: dict, evaluation: bool = False) -> list[Sample]:
+    78	    instance = sample.metadata["instance_id"]
+    79	    task_dir = Path(os.environ["HARBOR_TASKS_DIR"]) / instance
+    80	    sid = f"{instance}-{sample.index}-{uuid.uuid4().hex[:8]}"
+    81	    reward = 0.0
+    82	    try:
+    83	        reward = await _run_trial(sid, task_dir, sampling_params)
+    84	    except Exception:
+    85	        logger.exception("trial %s failed", sid)
+    86	    samples = await _finish(sid)
+    87	    if not samples:
+    88	        sample.status = Sample.Status.ABORTED
+    89	        sample.reward = 0.0
+    90	        return [sample]
+    91	    for s in samples:
+    92	        s.index = sample.index
+    93	        s.group_index = sample.group_index
+    94	        s.prompt = sample.prompt
+    95	        s.label = sample.label
+    96	        s.reward = reward
+    97	        s.metadata = {**sample.metadata, **(s.metadata or {})}
+    98	    return samples

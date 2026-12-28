@@ -1,0 +1,751 @@
+"""Harbor environment backed by the sandbox gate.
+
+Use it wherever Harbor would otherwise create cloud sandboxes itself::
+
+    EnvironmentConfig(import_path="sandbox_broker.harbor_env:BrokerEnvironment", kwargs={...})
+
+or on the command line: ``harbor run -e sandbox_broker.harbor_env:BrokerEnvironment``
+(``--environment-import-path`` in some Harbor versions).
+
+The task's image comes from ``[environment].docker_image`` when set, otherwise from its
+``environment/`` build context (the gate only builds contexts on its allowlist). CPU and
+memory follow the task config and Harbor's overrides. Network access is the gate's policy
+(none unless the operator configured otherwise), whatever the task's ``network_mode`` says.
+
+For code that builds ``EnvironmentConfig(type=...)`` and cannot be changed, call
+``route_environment_type("<type>")`` once in the process before trials start.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import shlex
+from pathlib import Path
+
+from harbor.environments.base import BaseEnvironment, ExecResult
+from harbor.environments.capabilities import EnvironmentCapabilities
+
+from .client import AsyncBrokerClient, AsyncSandbox, pack_build_context
+
+log = logging.getLogger("sandbox_broker.harbor")
+
+try:  # present in current Harbor releases
+    from harbor.environments.definition import parse_dockerfile_workdir
+except ImportError:  # pragma: no cover
+    def parse_dockerfile_workdir(path: Path) -> str | None:
+        workdir = None
+        try:
+            for line in Path(path).read_text().splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].upper() == "WORKDIR":
+                    workdir = parts[1].strip()
+        except OSError:
+            return None
+        return workdir
+
+
+class BrokerEnvironment(BaseEnvironment):
+    """Runs each trial's task container as a broker sandbox."""
+
+    def __init__(self, environment_dir: Path, environment_name: str, session_id: str, trial_paths,
+                 task_env_config, *args, socket_path: str | None = None, sandbox_timeout_secs: int | None = None,
+                 idle_timeout_secs: int | None = None, **kwargs):
+        # options meant for other environment types (``--ek`` values) are dropped, not forwarded
+        accepted = inspect.signature(BaseEnvironment.__init__).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values()):
+            for key in [k for k in kwargs if k not in accepted]:
+                kwargs.pop(key)
+        else:
+            for key in ("app_name", "secrets", "registry_secret", "volumes", "sandbox_idle_timeout_secs",
+                        "auto_labels", "labels", "region", "keepalive"):
+                kwargs.pop(key, None)
+        self._client = AsyncBrokerClient(socket_path)
+        self._sandbox: AsyncSandbox | None = None
+        self._sandbox_timeout = sandbox_timeout_secs
+        self._idle_timeout = idle_timeout_secs
+        super().__init__(environment_dir=environment_dir, environment_name=environment_name, session_id=session_id,
+                         trial_paths=trial_paths, task_env_config=task_env_config, *args, **kwargs)
+        self._workdir = task_env_config.workdir or parse_dockerfile_workdir(self.environment_dir / "Dockerfile")
+
+    @staticmethod
+    def type() -> str:
+        return "sandbox-broker"
+
+    @property
+    def capabilities(self) -> EnvironmentCapabilities:
+        return EnvironmentCapabilities(disable_internet=True)
+
+    @classmethod
+    def preflight(cls) -> None:
+        return None
+
+    def _validate_definition(self) -> None:
+        if self.task_env_config.docker_image:
+            return
+        if not (self.environment_dir / "Dockerfile").is_file():
+            raise FileNotFoundError(f"{self.environment_dir / 'Dockerfile'} not found")
+
+    async def start(self, force_build: bool) -> None:
+        cfg = self.task_env_config
+        if getattr(self, "_network_is_public", False):
+            log.info("%s: task asks for network access; the gate's policy decides", self.environment_name)
+        source: dict = {}
+        if cfg.docker_image:
+            source["image"] = cfg.docker_image
+        else:
+            source["build_context"] = await asyncio.to_thread(pack_build_context, self.environment_dir)
+        cpus = getattr(self, "_effective_cpus", cfg.cpus)
+        memory = getattr(self, "_effective_memory_mb", cfg.memory_mb)
+        labels = {"session": self.session_id[:128], "environment": self.environment_name[:128]}
+        self._sandbox = await self._client.create(
+            **source, cpu=cpus, memory_mb=memory, timeout_s=self._sandbox_timeout,
+            idle_timeout_s=self._idle_timeout, labels=labels)
+        if cfg.workdir:
+            await self.exec(f"mkdir -p {shlex.quote(cfg.workdir)}", user="root")
+        if hasattr(self, "ensure_dirs") and hasattr(self, "_mount_targets"):
+            await self.ensure_dirs(self._mount_targets(writable_only=True))
+        if hasattr(self, "_upload_environment_dir_after_start"):
+            await self._upload_environment_dir_after_start()
+
+    async def stop(self, delete: bool) -> None:
+        if self._sandbox is not None:
+            try:
+                await self._sandbox.terminate()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("terminate failed: %s", exc)
+            self._sandbox = None
+
+    def _require(self) -> AsyncSandbox:
+        if self._sandbox is None:
+            raise RuntimeError("Sandbox not found. Please start the environment first.")
+        return self._sandbox
+
+    async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None,
+                   timeout_sec: int | None = None, user: str | int | None = None) -> ExecResult:
+        sb = self._require()
+        user = self._resolve_user(user)
+        if user is not None:
+            if isinstance(user, int):
+                user_arg = f"$(getent passwd {user} | cut -d: -f1)"
+            else:
+                user_arg = shlex.quote(str(user))
+            command = f"su {user_arg} -s /bin/bash -c {shlex.quote(command)}"
+        r = await sb.exec("bash", "-c", command, timeout=timeout_sec, workdir=cwd or self._workdir,
+                          env=self._merge_env(env))
+        return ExecResult(stdout=r.stdout, stderr=r.stderr, return_code=r.returncode)
+
+    async def upload_file(self, source_path: Path | str, target_path: str) -> None:
+        await self._require().put_file(target_path, Path(source_path))
+
+    async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
+        await self._require().upload_dir(source_dir, target_dir)
+
+    async def download_file(self, source_path: str, target_path: Path | str) -> None:
+        data = await self._require().get_file(source_path)
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(target.write_bytes, data)
+
+    async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
+        await self._require().download_dir(source_dir, target_dir)
+
+
+def route_environment_type(type_name: str) -> None:
+    """Route one of Harbor's built-in environment types (by its value) to the gate in this process."""
+    from harbor.environments import factory
+    from harbor.models.environment_type import EnvironmentType
+
+    factory._ENVIRONMENT_REGISTRY[EnvironmentType(type_name)] = factory._EnvEntry(
+        "sandbox_broker.harbor_env", "BrokerEnvironment", None)
+
+
+__all__ = ["BrokerEnvironment", "route_environment_type"]
+=== protocol ===
+"""Wire format between clients and the gate daemon (platform-neutral).
+
+One JSON object per line over a Unix stream socket. A request is a single line with an
+``op`` field; the reply is a single line, preceded by ``{"event": ...}`` lines when the
+client asked an ``exec`` to stream its output. Binary data travels base64-encoded.
+
+Requests (optional fields in brackets):
+  ping
+  create     image | build_context_b64, [cpu, memory_mb, timeout_s, idle_timeout_s,
+             workdir, env, labels]                                     -> id, ...
+  exec       id, argv, [timeout_s, workdir, env, stdin_b64, stream, binary]
+                                                                       -> rc, stdout, stderr, timed_out
+  put_file   id, path, data_b64, [mode]                               (alias: put)
+  get_file   id, path                                                  -> data_b64 (alias: get)
+  terminate  id
+  poll       id                                                        -> running, rc
+  list       [all]                                                     -> sandboxes
+  usage                                                                -> budget and counters
+  policy                                                               -> effective limits
+  shutdown   [exit]                                                    (admin only)
+
+Successful replies carry ``"ok": true``. Errors are ``{"ok": false, "error": <message>,
+"error_type": <kind>}``.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+PROTOCOL_VERSION = 1
+
+COMMON_FIELDS = {"op", "request_id"}
+
+REQUEST_FIELDS: dict[str, set[str]] = {
+    "ping": set(),
+    "create": {"image", "build_context_b64", "cpu", "memory_mb", "timeout_s", "idle_timeout_s",
+               "workdir", "env", "labels"},
+    "exec": {"id", "argv", "timeout_s", "workdir", "env", "stdin_b64", "stream", "binary"},
+    "put_file": {"id", "path", "data_b64", "mode"},
+    "get_file": {"id", "path"},
+    "terminate": {"id"},
+    "poll": {"id"},
+    "list": {"all"},
+    "usage": set(),
+    "policy": set(),
+    "shutdown": {"exit"},
+}
+
+ALIASES = {"put": "put_file", "get": "get_file", "status": "usage"}
+
+ADMIN_OPS = {"shutdown"}
+
+
+class BrokerError(Exception):
+    """An error reported to the client. ``kind`` is a stable machine-readable category."""
+
+    kind = "error"
+    detail = ""  # platform details; only admins see them (server.process)
+
+    def __init__(self, message: str, kind: str | None = None):
+        super().__init__(message)
+        if kind:
+            self.kind = kind
+
+
+class BadRequest(BrokerError):
+    kind = "bad_request"
+
+
+class PolicyDenied(BrokerError):
+    kind = "denied"
+
+
+class QuotaExceeded(BrokerError):
+    kind = "quota"
+
+
+class SandboxNotFound(BrokerError):
+    kind = "not_found"
+
+
+class BackendFailure(BrokerError):
+    kind = "backend"
+
+
+class BrokerUnavailable(BrokerError):
+    kind = "unavailable"
+
+
+ERROR_TYPES = {cls.kind: cls for cls in (BadRequest, PolicyDenied, QuotaExceeded, SandboxNotFound,
+                                         BackendFailure, BrokerUnavailable)}
+
+
+def error_from_reply(reply: dict[str, Any]) -> BrokerError:
+    cls = ERROR_TYPES.get(reply.get("error_type", ""), BrokerError)
+    return cls(str(reply.get("error", "unknown error")), reply.get("error_type"))
+
+
+def encode(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+
+def decode(line: bytes) -> dict[str, Any]:
+    obj = json.loads(line)
+    if not isinstance(obj, dict):
+        raise BadRequest("request must be a JSON object")
+    return obj
+
+
+def validate_request(req: dict[str, Any]) -> str:
+    op = req.get("op")
+    if not isinstance(op, str):
+        raise BadRequest("missing 'op'")
+    op = ALIASES.get(op, op)
+    if op not in REQUEST_FIELDS:
+        raise BadRequest(f"unknown op {op!r}")
+    unknown = set(req) - COMMON_FIELDS - REQUEST_FIELDS[op]
+    if unknown:
+        raise BadRequest(f"unsupported field(s) for {op}: {', '.join(sorted(unknown))}")
+    return op
+=== client ===
+"""Clients for the sandbox gate (standard library only, platform-neutral).
+
+Sync::
+
+    from sandbox_broker import BrokerClient
+    client = BrokerClient()
+    sb = client.create("python:3.12-slim-bookworm", cpu=1, memory_mb=2048, timeout_s=1800)
+    r = sb.exec("bash", "-c", "ls /app", timeout=60)
+    print(r.returncode, r.stdout)
+    sb.put_file("/tmp/x.txt", b"hello")
+    sb.terminate()
+
+Async: the same names on ``AsyncBrokerClient`` / ``AsyncSandbox``, awaited.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import dataclasses
+import io
+import json
+import os
+import socket
+import tarfile
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .policy import DEFAULT_SOCKET_PATH
+from .protocol import BrokerUnavailable, encode, error_from_reply
+
+OutputHandler = Callable[[str, "str | bytes"], Any]
+
+CREATE_REPLY_TIMEOUT = 1800.0
+EXEC_GRACE = 120.0
+FILE_REPLY_TIMEOUT = 600.0
+
+
+def default_socket_path() -> str:
+    return os.environ.get("SANDBOX_GATE_SOCKET") or os.environ.get("SANDBOX_BROKER_SOCKET") or DEFAULT_SOCKET_PATH
+
+
+@dataclasses.dataclass
+class ExecResult:
+    returncode: int
+    stdout: str | bytes
+    stderr: str | bytes
+    timed_out: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    duration_s: float = 0.0
+
+    @property
+    def exit_code(self) -> int:
+        return self.returncode
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+
+def _create_msg(image, build_context, cpu, memory_mb, timeout_s, idle_timeout_s, workdir, env, labels):
+    msg: dict[str, Any] = {"op": "create"}
+    if (image is None) == (build_context is None):
+        raise ValueError("give exactly one of image or build_context")
+    if image is not None:
+        msg["image"] = image
+    else:
+        msg["build_context_b64"] = base64.b64encode(pack_build_context(build_context)).decode()
+    for key, val in (("cpu", cpu), ("memory_mb", memory_mb), ("timeout_s", timeout_s),
+                     ("idle_timeout_s", idle_timeout_s), ("workdir", workdir), ("env", env), ("labels", labels)):
+        if val is not None:
+            msg[key] = val
+    return msg
+
+
+def _exec_reply_timeout(timeout):
+    # No timeout given: the daemon applies the policy default/max, so wait for its reply without a client-side cap.
+    return None if timeout is None else timeout + EXEC_GRACE
+
+
+def _exec_msg(sid, argv, timeout, workdir, env, stdin, binary, stream):
+    if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+        argv = tuple(argv[0])
+    msg: dict[str, Any] = {"op": "exec", "id": sid, "argv": [str(a) for a in argv]}
+    if timeout is not None:
+        msg["timeout_s"] = int(timeout)
+    if workdir is not None:
+        msg["workdir"] = workdir
+    if env:
+        msg["env"] = {k: str(v) for k, v in env.items() if v is not None}
+    if stdin is not None:
+        data = stdin.encode() if isinstance(stdin, str) else bytes(stdin)
+        msg["stdin_b64"] = base64.b64encode(data).decode()
+    if binary:
+        msg["binary"] = True
+    if stream:
+        msg["stream"] = True
+    return msg
+
+
+def _exec_result(reply: dict, binary: bool, streamed: dict[str, list] | None) -> ExecResult:
+    if streamed is not None:
+        if binary:
+            out, err = b"".join(streamed["stdout"]), b"".join(streamed["stderr"])
+        else:
+            out, err = "".join(streamed["stdout"]), "".join(streamed["stderr"])
+    elif binary:
+        out = base64.b64decode(reply.get("stdout_b64", ""))
+        err = base64.b64decode(reply.get("stderr_b64", ""))
+    else:
+        out, err = reply.get("stdout", ""), reply.get("stderr", "")
+    return ExecResult(returncode=int(reply.get("rc", -1)), stdout=out, stderr=err,
+                      timed_out=bool(reply.get("timed_out")), stdout_truncated=bool(reply.get("stdout_truncated")),
+                      stderr_truncated=bool(reply.get("stderr_truncated")),
+                      duration_s=float(reply.get("duration_s", 0.0)))
+
+
+def _event_data(ev: dict, binary: bool):
+    return base64.b64decode(ev.get("data_b64", "")) if binary else ev.get("data", "")
+
+
+def pack_build_context(path: str | os.PathLike | bytes) -> bytes:
+    """tar.gz of a Docker build context directory (the Dockerfile must be at its root)."""
+    if isinstance(path, (bytes, bytearray)):
+        return bytes(path)
+    root = Path(path)
+    if not (root / "Dockerfile").is_file():
+        raise ValueError(f"{root} has no Dockerfile")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for p in sorted(root.rglob("*")):
+            if p.is_symlink():
+                raise ValueError(f"symlinks are not supported in build contexts: {p}")
+            rel = p.relative_to(root).as_posix()
+            info = tf.gettarinfo(str(p), arcname=rel)
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = 0
+            if p.is_file():
+                with open(p, "rb") as f:
+                    tf.addfile(info, f)
+            elif p.is_dir():
+                tf.addfile(info)
+    return buf.getvalue()
+
+
+def _tar_dir(local_dir: str | os.PathLike) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        tf.add(str(local_dir), arcname=".")
+    return buf.getvalue()
+
+
+def _untar(data: bytes, dest: str | os.PathLike) -> None:
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+        try:
+            tf.extractall(dest, filter="data")
+        except TypeError:  # Python < 3.12 without extraction filters
+            for m in tf.getmembers():
+                target = (dest / m.name).resolve()
+                if not str(target).startswith(str(dest.resolve())) or m.issym() or m.islnk() or m.isdev():
+                    continue
+                tf.extract(m, dest)
+
+
+# ============================================================================ sync
+
+
+class BrokerClient:
+    def __init__(self, socket_path: str | None = None, connect_timeout: float = 30.0):
+        self.socket_path = socket_path or default_socket_path()
+        self.connect_timeout = connect_timeout
+
+    def _connect(self) -> socket.socket:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.connect_timeout)
+        try:
+            s.connect(self.socket_path)
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            s.close()
+            raise BrokerUnavailable(f"sandbox broker is not running at {self.socket_path}") from exc
+        return s
+
+    def call(self, msg: dict, timeout: float | None = 300.0,
+             on_event: Callable[[dict], None] | None = None) -> dict:
+        s = self._connect()
+        try:
+            s.settimeout(timeout)
+            s.sendall(encode(msg))
+            f = s.makefile("rb")
+            while True:
+                line = f.readline()
+                if not line:
+                    raise BrokerUnavailable(f"broker closed the connection during {msg.get('op')}")
+                reply = json.loads(line)
+                if "event" in reply:
+                    if on_event:
+                        on_event(reply)
+                    continue
+                if not reply.get("ok", "error" not in reply):
+                    raise error_from_reply(reply)
+                return reply
+        except socket.timeout as exc:
+            raise TimeoutError(f"no reply from broker for {msg.get('op')} within {timeout}s") from exc
+        finally:
+            s.close()
+
+    def ping(self, timeout: float = 10.0) -> dict:
+        return self.call({"op": "ping"}, timeout=timeout)
+
+    def usage(self) -> dict:
+        return self.call({"op": "usage"})
+
+    def policy(self) -> dict:
+        return self.call({"op": "policy"})["policy"]
+
+    def list(self, all: bool = False) -> list[dict]:
+        return self.call({"op": "list", **({"all": True} if all else {})})["sandboxes"]
+
+    def shutdown(self, exit: bool = True) -> dict:
+        return self.call({"op": "shutdown", "exit": exit}, timeout=600)["summary"]
+
+    def create(self, image: str | None = None, *, build_context: str | os.PathLike | bytes | None = None,
+               cpu: float | None = None, memory_mb: int | None = None, timeout_s: int | None = None,
+               idle_timeout_s: int | None = None, workdir: str | None = None, env: dict | None = None,
+               labels: dict | None = None) -> "Sandbox":
+        msg = _create_msg(image, build_context, cpu, memory_mb, timeout_s, idle_timeout_s, workdir, env, labels)
+        reply = self.call(msg, timeout=CREATE_REPLY_TIMEOUT)
+        return Sandbox(self, reply["id"], reply.get("sandbox", {}))
+
+    def sandbox(self, sandbox_id: str) -> "Sandbox":
+        return Sandbox(self, sandbox_id, {})
+
+
+class Sandbox:
+    def __init__(self, client: BrokerClient, sandbox_id: str, info: dict):
+        self.client = client
+        self.id = sandbox_id
+        self.info = info
+
+    @property
+    def object_id(self) -> str:
+        return self.id
+
+    def exec(self, *argv: str, timeout: int | None = None, workdir: str | None = None, env: dict | None = None,
+             stdin: str | bytes | None = None, binary: bool = False,
+             on_output: OutputHandler | None = None) -> ExecResult:
+        stream = on_output is not None
+        msg = _exec_msg(self.id, argv, timeout, workdir, env, stdin, binary, stream)
+        streamed: dict[str, list] | None = {"stdout": [], "stderr": []} if stream else None
+
+        def on_event(ev: dict) -> None:
+            data = _event_data(ev, binary)
+            streamed[ev["fd"]].append(data)
+            on_output(ev["fd"], data)
+
+        reply = self.client.call(msg, timeout=_exec_reply_timeout(timeout), on_event=on_event if stream else None)
+        return _exec_result(reply, binary, streamed)
+
+    run = exec
+
+    def put_file(self, path: str, data: str | bytes | os.PathLike, mode: int | None = None) -> None:
+        if isinstance(data, os.PathLike):
+            data = Path(data).read_bytes()
+        elif isinstance(data, str):
+            data = data.encode()
+        msg = {"op": "put_file", "id": self.id, "path": path, "data_b64": base64.b64encode(data).decode()}
+        if mode is not None:
+            msg["mode"] = mode
+        self.client.call(msg, timeout=FILE_REPLY_TIMEOUT)
+
+    def get_file(self, path: str) -> bytes:
+        reply = self.client.call({"op": "get_file", "id": self.id, "path": path}, timeout=FILE_REPLY_TIMEOUT)
+        return base64.b64decode(reply["data_b64"])
+
+    def upload_dir(self, local_dir: str | os.PathLike, remote_dir: str) -> None:
+        tmp = f"/tmp/.sandbox-broker-{uuid.uuid4().hex}.tar.gz"
+        self.put_file(tmp, _tar_dir(local_dir))
+        r = self.exec("sh", "-c", 'mkdir -p "$1" && tar -xzf "$2" -C "$1"; rc=$?; rm -f "$2"; exit $rc',
+                      "_", remote_dir, tmp, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"upload_dir failed ({r.returncode}): {r.stderr}")
+
+    def download_dir(self, remote_dir: str, local_dir: str | os.PathLike) -> None:
+        tmp = f"/tmp/.sandbox-broker-{uuid.uuid4().hex}.tar.gz"
+        r = self.exec("tar", "-czf", tmp, "-C", remote_dir, ".", timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"download_dir failed ({r.returncode}): {r.stderr}")
+        try:
+            _untar(self.get_file(tmp), local_dir)
+        finally:
+            self.exec("rm", "-f", tmp, timeout=60)
+
+    def poll(self) -> int | None:
+        reply = self.client.call({"op": "poll", "id": self.id})
+        return None if reply["running"] else (reply.get("rc") if reply.get("rc") is not None else 0)
+
+    def terminate(self) -> None:
+        self.client.call({"op": "terminate", "id": self.id}, timeout=180)
+
+    def __enter__(self) -> "Sandbox":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        try:
+            self.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ============================================================================ async
+
+
+class AsyncBrokerClient:
+    def __init__(self, socket_path: str | None = None, connect_timeout: float = 30.0):
+        self.socket_path = socket_path or default_socket_path()
+        self.connect_timeout = connect_timeout
+
+    async def call(self, msg: dict, timeout: float | None = 300.0,
+                   on_event: Callable[[dict], Awaitable[None] | None] | None = None) -> dict:
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(self.socket_path, limit=1 << 30), self.connect_timeout)
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise BrokerUnavailable(f"sandbox broker is not running at {self.socket_path}") from exc
+        try:
+            writer.write(encode(msg))
+            await writer.drain()
+
+            async def read_reply() -> dict:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        raise BrokerUnavailable(f"broker closed the connection during {msg.get('op')}")
+                    reply = json.loads(line)
+                    if "event" in reply:
+                        if on_event:
+                            res = on_event(reply)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        continue
+                    return reply
+
+            try:
+                reply = await asyncio.wait_for(read_reply(), timeout)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(f"no reply from broker for {msg.get('op')} within {timeout}s") from exc
+        finally:
+            writer.close()
+        if not reply.get("ok", "error" not in reply):
+            raise error_from_reply(reply)
+        return reply
+
+    async def ping(self, timeout: float = 10.0) -> dict:
+        return await self.call({"op": "ping"}, timeout=timeout)
+
+    async def usage(self) -> dict:
+        return await self.call({"op": "usage"})
+
+    async def policy(self) -> dict:
+        return (await self.call({"op": "policy"}))["policy"]
+
+    async def list(self, all: bool = False) -> list[dict]:
+        return (await self.call({"op": "list", **({"all": True} if all else {})}))["sandboxes"]
+
+    async def shutdown(self, exit: bool = True) -> dict:
+        return (await self.call({"op": "shutdown", "exit": exit}, timeout=600))["summary"]
+
+    async def create(self, image: str | None = None, *, build_context: str | os.PathLike | bytes | None = None,
+                     cpu: float | None = None, memory_mb: int | None = None, timeout_s: int | None = None,
+                     idle_timeout_s: int | None = None, workdir: str | None = None, env: dict | None = None,
+                     labels: dict | None = None) -> "AsyncSandbox":
+        if build_context is not None and not isinstance(build_context, (bytes, bytearray)):
+            build_context = await asyncio.to_thread(pack_build_context, build_context)
+        msg = _create_msg(image, build_context, cpu, memory_mb, timeout_s, idle_timeout_s, workdir, env, labels)
+        reply = await self.call(msg, timeout=CREATE_REPLY_TIMEOUT)
+        return AsyncSandbox(self, reply["id"], reply.get("sandbox", {}))
+
+    def sandbox(self, sandbox_id: str) -> "AsyncSandbox":
+        return AsyncSandbox(self, sandbox_id, {})
+
+
+class AsyncSandbox:
+    def __init__(self, client: AsyncBrokerClient, sandbox_id: str, info: dict):
+        self.client = client
+        self.id = sandbox_id
+        self.info = info
+
+    @property
+    def object_id(self) -> str:
+        return self.id
+
+    async def exec(self, *argv: str, timeout: int | None = None, workdir: str | None = None,
+                   env: dict | None = None, stdin: str | bytes | None = None, binary: bool = False,
+                   on_output: OutputHandler | None = None) -> ExecResult:
+        stream = on_output is not None
+        msg = _exec_msg(self.id, argv, timeout, workdir, env, stdin, binary, stream)
+        streamed: dict[str, list] | None = {"stdout": [], "stderr": []} if stream else None
+
+        async def on_event(ev: dict) -> None:
+            data = _event_data(ev, binary)
+            streamed[ev["fd"]].append(data)
+            res = on_output(ev["fd"], data)
+            if asyncio.iscoroutine(res):
+                await res
+
+        reply = await self.client.call(msg, timeout=_exec_reply_timeout(timeout),
+                                       on_event=on_event if stream else None)
+        return _exec_result(reply, binary, streamed)
+
+    run = exec
+
+    async def put_file(self, path: str, data: str | bytes | os.PathLike, mode: int | None = None) -> None:
+        if isinstance(data, os.PathLike):
+            data = await asyncio.to_thread(Path(data).read_bytes)
+        elif isinstance(data, str):
+            data = data.encode()
+        msg = {"op": "put_file", "id": self.id, "path": path, "data_b64": base64.b64encode(data).decode()}
+        if mode is not None:
+            msg["mode"] = mode
+        await self.client.call(msg, timeout=FILE_REPLY_TIMEOUT)
+
+    async def get_file(self, path: str) -> bytes:
+        reply = await self.client.call({"op": "get_file", "id": self.id, "path": path}, timeout=FILE_REPLY_TIMEOUT)
+        return base64.b64decode(reply["data_b64"])
+
+    async def upload_dir(self, local_dir: str | os.PathLike, remote_dir: str) -> None:
+        tmp = f"/tmp/.sandbox-broker-{uuid.uuid4().hex}.tar.gz"
+        await self.put_file(tmp, await asyncio.to_thread(_tar_dir, local_dir))
+        r = await self.exec("sh", "-c", 'mkdir -p "$1" && tar -xzf "$2" -C "$1"; rc=$?; rm -f "$2"; exit $rc',
+                            "_", remote_dir, tmp, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"upload_dir failed ({r.returncode}): {r.stderr}")
+
+    async def download_dir(self, remote_dir: str, local_dir: str | os.PathLike) -> None:
+        tmp = f"/tmp/.sandbox-broker-{uuid.uuid4().hex}.tar.gz"
+        r = await self.exec("tar", "-czf", tmp, "-C", remote_dir, ".", timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"download_dir failed ({r.returncode}): {r.stderr}")
+        try:
+            await asyncio.to_thread(_untar, await self.get_file(tmp), local_dir)
+        finally:
+            await self.exec("rm", "-f", tmp, timeout=60)
+
+    async def poll(self) -> int | None:
+        reply = await self.client.call({"op": "poll", "id": self.id})
+        return None if reply["running"] else (reply.get("rc") if reply.get("rc") is not None else 0)
+
+    async def terminate(self) -> None:
+        await self.client.call({"op": "terminate", "id": self.id}, timeout=180)
+
+    async def __aenter__(self) -> "AsyncSandbox":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        try:
+            await self.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+__all__ = ["AsyncBrokerClient", "AsyncSandbox", "BrokerClient", "ExecResult", "Sandbox",
+                          "default_socket_path", "pack_build_context"]
