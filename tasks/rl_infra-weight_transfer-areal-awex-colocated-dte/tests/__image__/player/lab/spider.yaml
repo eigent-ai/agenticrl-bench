@@ -1,0 +1,205 @@
+experiment_name: colocated-policy-sync
+trial_name: ${oc.env:TRIAL_ID}
+seed: 42
+# On the common colocation integration the AWEX adapters own memory handoff.
+enable_offload: false
+total_train_epochs: 10
+tokenizer_path: ${actor.path}
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 2
+  fileroot: ${oc.env:BENCH_RUN_ROOT}/outputs
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${oc.env:BENCH_RUN_ROOT}/name-resolve
+scheduler:
+  type: ray
+rollout:
+  backend: sglang:d1t2p1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  max_concurrent_rollouts: 16
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 0
+  enable_rollout_tracing: false
+  scheduling_spec: ${actor.scheduling_spec}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  dump_to_file: true
+  agent:
+    mode: inline
+    engine_max_tokens: ${gconfig.max_tokens}
+    export_style: concat
+    chat_template_type: concat
+    tool_call_parser: hermes
+    chat_template_kwargs:
+      enable_thinking: false
+    turn_discount: 1.0
+  _version: v2
+  setup_timeout: 600
+  workers_ready_timeout: 120
+  request_timeout: 300
+  scheduling_strategy:
+    type: separation
+    target: null
+    fork: true
+gconfig:
+  drop_incomplete_group: true
+  n_samples: 4
+  min_new_tokens: 0
+  max_new_tokens: 512
+  max_tokens: 8192
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+actor:
+  scheduling_strategy:
+    type: colocation
+    target: rollout
+    fork: true
+  backend: megatron:d2p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:BENCH_MODEL}
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  mb_spec:
+    max_tokens_per_mb: 8192
+    packing_algorithm: ffd
+  optimizer:
+    type: adam
+    lr: 1.7e-05
+    weight_decay: 0.017
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.001
+  eps_clip: 0.4
+  temperature: ${gconfig.temperature}
+  reward_scaling: 10.0
+  reward_bias: -0.5
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: true
+  use_decoupled_loss: true
+  rejection_sampling:
+    metric: ratio
+    upper: 5.0
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+  weight_update_mode: awex
+  enable_delta_weight_update: true
+  weight_update_delta_method: adamw
+  weight_update_anchor_interval: 2
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+  - task_type: worker
+    port_count: 2
+    gpu: 1
+    mem: 32
+    cmd: null
+    env_vars:
+      TMS_INIT_ENABLE: '0'
+      TMS_INIT_ENABLE_CPU_BACKUP: '0'
+      PYTHONPATH: ${oc.env:PYTHONPATH}
+      SQL_AGENT_DB_ROOT: ${oc.env:SQL_AGENT_DB_ROOT}
+      LD_LIBRARY_PATH: ${oc.env:LD_LIBRARY_PATH}
+      TRITON_PTXAS_PATH: ${oc.env:TRITON_PTXAS_PATH}
+      TRITON_PTXAS_BLACKWELL_PATH: ${oc.env:TRITON_PTXAS_BLACKWELL_PATH}
+      CUDA_HOME: ${oc.env:CUDA_HOME}
+      CUDNN_HOME: ${oc.env:CUDNN_HOME}
+      CURAND_HOME: ${oc.env:CURAND_HOME}
+      NVRTC_HOME: ${oc.env:NVRTC_HOME}
+      NVTE_CUDA_INCLUDE_DIR: ${oc.env:NVTE_CUDA_INCLUDE_DIR}
+      CUDA_PATH: ${oc.env:CUDA_PATH}
+      CPATH: ${oc.env:CPATH}
+      CPLUS_INCLUDE_PATH: ${oc.env:CPLUS_INCLUDE_PATH}
+      C_INCLUDE_PATH: ${oc.env:C_INCLUDE_PATH}
+      LIBRARY_PATH: ${oc.env:LIBRARY_PATH}
+      FLASHINFER_EXTRA_LDFLAGS: ${oc.env:FLASHINFER_EXTRA_LDFLAGS}
+      FLASHINFER_WORKSPACE_BASE: ${oc.env:FLASHINFER_WORKSPACE_BASE}
+    cpu: 4
+  _version: v2
+  setup_timeout: 600
+  workers_ready_timeout: 120
+  request_timeout: 600
+  megatron:
+    bridge_type: mbridge
+    enable_mtp: false
+ref: null
+sglang:
+  attention_backend: triton
+  mm_attention_backend: null
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  dtype: ${actor.dtype}
+  max_running_requests: 32
+  context_length: 8192
+  mem_fraction_static: 0.3
+  enable_memory_saver: true
+  enable_multimodal: false
+vllm:
+  model: ${actor.path}
+  seed: ${seed}
+  skip_tokenizer_init: false
+  dtype: ${actor.dtype}
+  max_model_len: 32768
+  gpu_memory_utilization: 0.8
+train_dataset:
+  batch_size: 8
+  shuffle: false
+  pin_memory: true
+  num_workers: 0
+  path: ${oc.env:BENCH_DATA}
+  type: rl
+  max_length: 8192
+  split: train[:32]
+valid_dataset: null
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+recover:
+  mode: disabled
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+  eval_before_train: false
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false
+  session_tracer:
+    enabled: false
+total_train_steps: 5
